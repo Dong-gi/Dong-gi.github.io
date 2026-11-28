@@ -8,6 +8,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -339,6 +342,171 @@ class Socks5ServerTest {
         waitUntil { srv.sessionCount == 0 && budget.inUse == 0 }
         client.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), echo.port, "2".toByteArray()))
         assertNull(client.receiveOrNull(800))
+    }
+
+    // 쉬는 묶음의 시험은 실제 시간으로 돈다(제어 연결의 읽기 시한이 시계다) — 쉬는 시간을 1초로 두어, PC 가 바빠 시험 스레드가 잠깐
+    // 밀려도(수백 ms) 닫히지 말아야 할 묶음이 닫히지 않게 한다. 닫는 때는 쉬는 시간 뒤 그 1/4 안이다.
+    private val udpIdleTestMs = 1000L
+
+    private fun msSince(startNanos: Long): Long = (System.nanoTime() - startNanos) / 1_000_000
+
+    @Test
+    fun 쉬는_UDP_묶음은_제어_연결이_열려_있어도_닫는다() {
+        // 손님이 FIN 없이 사라지면(PC 의 Wi-Fi 가 갑자기 끊김) 제어 연결의 끝이 오지 않는다 — 손님이 쉬는 시간만큼 보내지 않으면 닫아 자리를
+        // 돌려받는다.
+        val echo = closer.keep(UdpEcho())
+        val budget = ThreadBudget()
+        val srv = server(testEnv(budget = budget, timings = TetherTimings(udpIdleMs = udpIdleTestMs)))
+        val (control, relayPort) = associate(srv.actualPort)
+        val client = closer.keep(DatagramSocket(0, LOOPBACK))
+        val sentAt = System.nanoTime()
+        client.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), echo.port, "1".toByteArray()))
+        assertTrue(client.receiveOrNull() != null)
+        // 제어 연결은 열어 둔 채 아무것도 보내지 않는다 — 서버가 먼저 닫는다(손님은 끝을 읽는다).
+        assertEquals(-1, control.getInputStream().read(), "쉬는 묶음을 서버가 닫았다")
+        assertTrue(msSince(sentAt) >= udpIdleTestMs - 50, "쉬는 시간이 차기 전에는 닫지 않는다: ${msSince(sentAt)} ms")
+        waitUntil { srv.sessionCount == 0 && budget.inUse == 0 }
+        client.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), echo.port, "2".toByteArray()))
+        assertNull(client.receiveOrNull(600), "닫힌 묶음은 중계하지 않는다")
+    }
+
+    @Test
+    fun 손님이_보내는_동안은_UDP_묶음을_쉬는_시간을_넘겨도_닫지_않는다() {
+        val echo = closer.keep(UdpEcho())
+        val srv = server(testEnv(timings = TetherTimings(udpIdleMs = udpIdleTestMs)))
+        val (control, relayPort) = associate(srv.actualPort)
+        val client = closer.keep(DatagramSocket(0, LOOPBACK))
+        // 쉬는 시간의 두 배 넘게, 손님이 100ms 마다 보낸다.
+        val startedAt = System.nanoTime()
+        var round = 0
+        while (msSince(startedAt) < udpIdleTestMs * 2 + 300) {
+            client.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), echo.port, "k".toByteArray()))
+            assertTrue(client.receiveOrNull() != null, "보내는 동안 살아 있다(${round++}번째)")
+            Thread.sleep(100)
+        }
+        assertEquals(1, srv.sessionCount, "묶음이 그대로다")
+        control.soTimeout = 150
+        assertTrue(runCatching { control.getInputStream().read() }.exceptionOrNull() is SocketTimeoutException, "제어 연결을 닫지 않았다")
+    }
+
+    @Test
+    fun 원격이_계속_보내도_손님이_쉬면_UDP_묶음을_닫는다() {
+        // 쉬는 시간은 손님이 보낸 것만으로 센다 — 원격이 보낸 것까지 세면, 사라진 손님의 묶음을 원격(이나 그 포트를 맞힌 남)이 끝없이 붙든다.
+        val pusher = closer.keep(UdpPusher(gapMs = 50))
+        val budget = ThreadBudget()
+        val srv = server(testEnv(budget = budget, timings = TetherTimings(udpIdleMs = udpIdleTestMs)))
+        val (control, relayPort) = associate(srv.actualPort)
+        val client = closer.keep(DatagramSocket(0, LOOPBACK))
+        val sentAt = System.nanoTime()
+        client.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), pusher.port, "go".toByteArray()))
+        // 손님은 그 뒤로 아무것도 보내지 않는다. 원격은 스스로 계속 밀어 보낸다.
+        assertEquals(-1, control.getInputStream().read(), "원격이 보내고 있어도 손님이 쉰 묶음을 닫았다")
+        assertTrue(msSince(sentAt) >= udpIdleTestMs - 50, "쉬는 시간이 차기 전에는 닫지 않는다: ${msSince(sentAt)} ms")
+        // 그동안 원격의 것은 손님에게 닿고 있었다(중계는 했다 — 그것으로 묶음을 살려 두지 않았을 뿐). 손님 소켓에 쌓인 것을 센다.
+        var arrived = 0
+        while (client.receiveOrNull(200) != null) arrived++
+        assertTrue(arrived >= 3, "쉬는 동안 원격이 밀어 보낸 것이 손님에게 닿았다: ${arrived}개")
+        // 닫힌 때에도 원격은 보내고 있었다(닫힌 뒤에도 더 보낸다 — 멎은 원격 탓에 닫힌 것이 아니다).
+        val pushedByThen = pusher.pushes.get()
+        waitUntil { pusher.pushes.get() > pushedByThen }
+        waitUntil { srv.sessionCount == 0 && budget.inUse == 0 }
+    }
+
+    @Test
+    fun 다른_출발지의_패킷은_쉬는_UDP_묶음을_붙들지_못한다() {
+        val echo = closer.keep(UdpEcho())
+        val srv = server(testEnv(timings = TetherTimings(udpIdleMs = udpIdleTestMs)))
+        val (control, relayPort) = associate(srv.actualPort)
+        val client = closer.keep(DatagramSocket(0, LOOPBACK))
+        client.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), echo.port, "1".toByteArray()))
+        assertTrue(client.receiveOrNull() != null)
+        // 손님은 쉬고, 같은 주소의 다른 포트(배운 포트가 아니다)가 계속 보낸다 — 중계하지도, 묶음이 살아 있다고 치지도 않는다.
+        val intruder = closer.keep(DatagramSocket(0, LOOPBACK))
+        val done = AtomicBoolean(false)
+        val knocking = thread(isDaemon = true, name = "test-udp-intruder") {
+            while (!done.get()) {
+                runCatching { intruder.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), echo.port, "x".toByteArray())) }
+                Thread.sleep(50)
+            }
+        }
+        try {
+            assertEquals(-1, control.getInputStream().read(), "남의 패킷이 오는 중에도 손님이 쉰 묶음을 닫았다")
+        } finally {
+            done.set(true)
+            knocking.join(2000)
+        }
+        assertEquals(1, echo.received.get(), "남의 패킷은 중계하지 않았다")
+    }
+
+    @Test
+    fun CONNECT_는_첫_주소에_붙지_못하면_통과한_다음_주소로_간다() {
+        val echo = closer.keep(EchoServer())
+        val dead = InetAddress.getByName("127.0.0.2")
+        val names = TestDestinations(names = mapOf("multi.test" to listOf(dead, LOOPBACK)))
+        val dialed = CopyOnWriteArrayList<Pair<InetAddress, Int>>()
+        val firstFails = object : Outbound {
+            override fun connect(address: InetAddress, port: Int, timeoutMs: Int): Socket {
+                dialed += address to timeoutMs
+                if (address == dead) throw java.net.ConnectException("시험 — 죽은 주소")
+                return Outbound.DIRECT.connect(address, port, timeoutMs)
+            }
+
+            override fun openUdp(): DatagramSocket = Outbound.DIRECT.openUdp()
+        }
+        val srv = server(testEnv(destinations = names, outbound = firstFails))
+        val s = greet(srv.actualPort)
+        assertEquals(0, request(s, 1, 3, "multi.test".toByteArray(), echo.port)[1].toInt(), "다음 주소로 붙었다")
+        s.getOutputStream().write("x".toByteArray())
+        assertEquals('x'.code, s.getInputStream().read())
+        assertEquals(listOf("multi.test"), names.asked.toList(), "이름은 한 번만 푼다")
+        assertEquals(listOf(dead, LOOPBACK), dialed.map { it.first }, "통과한 주소를 차례로")
+        assertTrue(dialed[0].second < dialed[1].second, "뒤에 해 볼 주소가 남은 시도는 더 짧은 시한으로: $dialed")
+        // 모두 붙지 못하면 예전처럼 연결 거부로 답한다.
+        val allDead = TestDestinations(names = mapOf("dead.test" to listOf(dead, InetAddress.getByName("127.0.0.3"))))
+        val refusing = object : Outbound {
+            override fun connect(address: InetAddress, port: Int, timeoutMs: Int): Socket = throw java.net.ConnectException("시험")
+
+            override fun openUdp(): DatagramSocket = Outbound.DIRECT.openUdp()
+        }
+        val srv2 = server(testEnv(destinations = allDead, outbound = refusing))
+        assertEquals(5, request(greet(srv2.actualPort), 1, 3, "dead.test".toByteArray(), 80)[1].toInt())
+    }
+
+    @Test
+    fun 멈춘_뒤에는_남은_주소로_붙어_보지_않는다() {
+        // 첫 주소에 붙는 중에 서버가 멈췄다 — 그 시도가 끝나도 다음 주소로 새 바깥 연결을 열지 않는다.
+        val echo = closer.keep(EchoServer())
+        val dead = InetAddress.getByName("127.0.0.2")
+        val names = TestDestinations(names = mapOf("multi.test" to listOf(dead, LOOPBACK)))
+        val dialed = CopyOnWriteArrayList<InetAddress>()
+        val dialing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val slowFirst = object : Outbound {
+            override fun connect(address: InetAddress, port: Int, timeoutMs: Int): Socket {
+                dialed += address
+                if (address != dead) return Outbound.DIRECT.connect(address, port, timeoutMs)
+                dialing.countDown()
+                // 놓아줄 때까지 '붙는 중' 이다. stop() 이 일꾼을 깨워도(인터럽트) 실패한 시도로 끝낸다.
+                try {
+                    release.await(10, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    // 아래의 실패로 끝낸다
+                }
+                throw java.net.ConnectException("시험 — 죽은 주소")
+            }
+
+            override fun openUdp(): DatagramSocket = Outbound.DIRECT.openUdp()
+        }
+        val budget = ThreadBudget()
+        val srv = server(testEnv(budget = budget, destinations = names, outbound = slowFirst))
+        val s = greet(srv.actualPort)
+        s.getOutputStream().write(requestBytes(1, 3, "multi.test".toByteArray(), echo.port))
+        assertTrue(dialing.await(5, TimeUnit.SECONDS), "첫 주소에 붙는 중이다")
+        srv.stop()
+        release.countDown()
+        waitUntil { budget.inUse == 0 }
+        assertEquals(listOf(dead), dialed.toList(), "멈춘 뒤에는 다음 주소로 가지 않는다")
+        assertEquals(0, echo.accepted.get(), "원격에 붙지 않았다")
     }
 
     @Test

@@ -35,23 +35,31 @@ PORT="${1:-1080}"
 echo ""
 echo "[1/1] Starting tun2proxy on socks5://192.168.49.1:$PORT ..."
 # UDP ASSOCIATE is supported in Wi-Fi mode, so --dns over-tcp is not needed.
-# --setup automatically adds a host route for 192.168.49.1 via the Wi-Fi interface,
-# preventing the proxy traffic itself from looping back into the TUN adapter.
+# --setup does NOT add a host route for the proxy here: 192.168.49.1 is a private
+# address, and tun2proxy only adds that bypass route for a public proxy address.
+# The proxy traffic stays out of the TUN interface because the Wi-Fi interface's own
+# on-link route (192.168.49.0/24) is more specific than the TUN default route.
+# If the Wi-Fi link drops, that route is gone and tun2proxy's connection to the phone
+# loops back into the TUN interface. Nothing in this script prevents that: stop it with
+# Ctrl+C, reconnect the Wi-Fi, and start it again.
 # utun5: avoids utun0-utun3 commonly used by VPN software
-cleanup() {
-    echo ""
-    echo "Cleaning up..."
-    # No DNS reset here. This script never touches the system resolver --
-    # tun2proxy applies --dns-addr to the TUN interface only. The previous
-    # `networksetup -setdnsservers Wi-Fi Empty` wiped whatever the user had
-    # configured on their Wi-Fi service: state this script never created.
-    route delete 192.168.49.1 2>/dev/null
-}
-# Clean up once, on exit: Ctrl+C or a kill becomes an exit (130/143), which runs the EXIT trap.
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+#
+# Nothing to clean up afterwards. This script adds no route and changes no DNS setting of
+# its own; tun2proxy undoes its own --setup changes (routes, DNS) when it exits. An earlier
+# version ran `route delete 192.168.49.1` here, removing a route that nothing had added.
+#
+# What --setup itself changes: besides the routes, it points the system DNS at the TUN
+# gateway (it rewrites /etc/resolv.conf and sets the DNS servers of the primary network
+# service) and puts both back on a normal exit (Ctrl+C). If tun2proxy is killed hard and
+# name lookups keep failing afterwards, reset the DNS servers of the Wi-Fi service:
+#     networksetup -setdnsservers Wi-Fi Empty
+# One thing it does not put back: it turns on IP forwarding (net.inet.ip.forwarding=1),
+# which stays on until the next reboot. To turn it off sooner:
+#     sudo sysctl -w net.inet.ip.forwarding=0
+#
+# exec: tun2proxy replaces this shell, so Ctrl+C or a kill reaches it directly and it can
+# undo its changes (a kill sent to a waiting shell would leave tun2proxy running).
 
 # DNS goes to 1.0.0.1 (Cloudflare, same resolver as 1.1.1.1): some mobile carriers
 # do not route 1.1.1.1 at all, and then every name lookup on the Mac fails.
-"$DIR/tun2proxy" --tun utun5 --dns-addr 1.0.0.1 --setup --proxy socks5://192.168.49.1:$PORT
+exec "$DIR/tun2proxy" --tun utun5 --dns-addr 1.0.0.1 --setup --proxy socks5://192.168.49.1:$PORT

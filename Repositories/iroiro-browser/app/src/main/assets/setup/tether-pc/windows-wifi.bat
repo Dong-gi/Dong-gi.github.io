@@ -57,8 +57,13 @@ echo [1/1] Starting tun2proxy on socks5://192.168.49.1:%PORT% (requires Administ
 REM UDP ASSOCIATE is supported, so --dns over-tcp is not needed.
 REM DNS goes to 1.0.0.1 (Cloudflare, same resolver as 1.1.1.1): some mobile carriers
 REM do not route 1.1.1.1 at all, and then every name lookup on the PC fails.
-REM --setup automatically adds a host route for 192.168.49.1 via the Wi-Fi interface,
-REM preventing the proxy traffic itself from looping back into the TUN adapter.
+REM --setup does NOT add a host route for the proxy here: 192.168.49.1 is a private
+REM address, and tun2proxy only adds that bypass route for a public proxy address.
+REM The proxy traffic stays out of the TUN adapter because the Wi-Fi interface's own
+REM on-link route (192.168.49.0/24) is more specific than the TUN default route.
+REM If the Wi-Fi link drops, that route is gone and tun2proxy's connection to the phone
+REM loops back into the TUN adapter. Nothing in this script prevents that: stop it with
+REM Ctrl+C, reconnect the Wi-Fi, and start it again.
 "%~dp0tun2proxy.exe" --tun USBTether --dns-addr 1.0.0.1 --setup --proxy socks5://192.168.49.1:%PORT%
 REM The elevated window closes when this script ends - stop on an error so the message can be read.
 if errorlevel 1 pause

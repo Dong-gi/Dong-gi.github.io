@@ -169,6 +169,10 @@ namespace WebTether
             Log.Write("시작", "서비스 " + AppInfo.Name + " " + AppInfo.Version + " · tun2proxy " + Embedded.Tun2proxyVersion + (dryRun ? " · dry-run" : "") +
                               " · 상태 " + paths.Root + " (" + policy.Name + ")");
             foreach (var n in notes) Log.Write("상태 폴더", n);
+            // 뜻밖의 예외를 로그에 남긴다 — 처리기가 없으면 일꾼 스레드의 예외는 프로세스를 말없이 죽이고(SCM 이 다시 띄울 뿐), 메시지 고리의
+            // 예외는 비대화형 프로세스에서 WinForms 가 말없이 버려 까닭을 알 길이 없다(메시지 고리 쪽은 UI 스레드에서 건다 — 아래).
+            onUnhandled = (s, e) => LogUnexpected("잡히지 않은 예외 — 프로세스가 끝납니다", e.ExceptionObject);
+            AppDomain.CurrentDomain.UnhandledException += onUnhandled;
             WarnClrVariables();
             if (!dryRun)
             {
@@ -182,6 +186,9 @@ namespace WebTether
             {
                 try
                 {
+                    // 이 스레드의 메시지 고리(타이머 Tick·Post 된 일·async void 의 이어짐)에서 나온 예외 — 적고 고리는 이어 간다. 이 처리기는
+                    // 스레드마다 따로다(Application.ThreadException).
+                    Application.ThreadException += (s, e) => LogUnexpected("메시지 고리의 예외 — 그 일은 중간에 끊겼습니다", e.Exception);
                     SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
                     ui = SynchronizationContext.Current;
                     ConsoleCtrl.IgnoreForThisProcess();
@@ -247,7 +254,13 @@ namespace WebTether
             uiThread.SetApartmentState(ApartmentState.STA);
             uiThread.Start();
             ready.Wait();
-            if (failed != null) { error = failed.Message; return false; }
+            if (failed != null)
+            {
+                // 서지 못했다 — 처리기를 걷는다(걸어 둔 채면 이 몸통을 쥐고 남는다. 부르는 쪽이 Stop 을 부른다는 보장이 없다).
+                Unwatch();
+                error = failed.Message;
+                return false;
+            }
 
             var me = PipeForCurrentUser ? WindowsIdentity.GetCurrent().User : null;
             pipe = new PipeServer(pipeName, PipeAcl.Build(me), Handle, m => Log.Write("파이프", m));
@@ -258,6 +271,28 @@ namespace WebTether
             // 이름을 남이 먼저 잡았거나(선점) 고리가 끝났으면 다시 잡는다 — 트레이는 서비스의 PID 로 서버를 가리므로 그동안 남의 서버를 믿지 않는다.
             pipeRetry = new System.Threading.Timer(_ => RetryPipe(), null, PipeRetryMs, PipeRetryMs);
             return true;
+        }
+
+        UnhandledExceptionEventHandler onUnhandled;
+
+        /// <summary>잡히지 않은 예외의 처리기를 걸어 두었는가(시험용) — <see cref="Start"/> 가 걸고, 서지 못했거나 <see cref="Stop"/> 이면 걷는다.</summary>
+        internal bool WatchesUnhandled { get { return onUnhandled != null; } }
+
+        void Unwatch()
+        {
+            if (onUnhandled != null) { AppDomain.CurrentDomain.UnhandledException -= onUnhandled; onUnhandled = null; }
+        }
+
+        /// <summary>뜻밖의 예외를 로그에 한 줄로(줄바꿈은 ' | ' 로 — Log 가 제어 글자를 걷고 길이를 묶는다). 여기서 다시 던지지 않는다.</summary>
+        internal void LogUnexpected(string what, object error)
+        {
+            try
+            {
+                var text = (error == null ? "(없음)" : error.ToString()).Replace("\r\n", " | ").Replace("\n", " | ");
+                var l = Log;
+                if (l != null) l.Write("오류", what + ": " + text);
+            }
+            catch (Exception) { }
         }
 
         void RetryPipe()
@@ -598,6 +633,7 @@ namespace WebTether
                 u.Post(_ => { if (appCtx != null) appCtx.ExitThread(); }, null);
             }
             if (uiThread != null) uiThread.Join(3000);
+            Unwatch();
             if (Log != null) Log.Write("서비스", "멈춤");
             if (rootHold != null) { rootHold.Dispose(); rootHold = null; }
         }

@@ -3,7 +3,6 @@ package io.github.donggi.iroirobrowser.tether.core
 import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.InetAddress
 import java.net.Socket
 import java.util.Locale
 
@@ -89,7 +88,7 @@ class HttpProxyServer(
         }
         val destination = resolveOrReject(client, host) ?: return
         val remote = try {
-            env.outbound.connect(destination, port, CONNECT_TIMEOUT_MS)
+            connectAny(destination, port, CONNECT_TIMEOUT_MS)
         } catch (e: Exception) {
             // 목적지를 남기지 않는다(TetherLog 의 규칙). 종류만.
             env.log.w(TAG, "CONNECT 실패: ${e.javaClass.simpleName}")
@@ -177,9 +176,17 @@ class HttpProxyServer(
             sendStatus(client.getOutputStream(), 400, "Bad Request")
             return
         }
-        val pathStart = absoluteUri.indexOf('/', "http://".length).let { if (it == -1) absoluteUri.length else it }
-        val hostPort = absoluteUri.substring("http://".length, pathStart)
-        val path = if (pathStart == absoluteUri.length) "/" else absoluteUri.substring(pathStart)
+        // 호스트(권한부)는 `/`·`?`·`#` 가운데 먼저 나오는 것 앞까지다 — `/` 로만 찾으면 경로 없이 질의가 바로 붙은 주소
+        // (`http://example.com?x=1`)의 질의까지 호스트로 읽는다. 경로가 없으면 `/` 를 채우고 질의는 그대로 넘긴다. 호스트 바로 뒤의
+        // 조각(`http://example.com#top`)은 버린다 — 경로·질의 뒤의 `#` 는 예전처럼 손대지 않고 넘긴다(요청 대상에 조각을 싣는 손님은 없다).
+        val authorityEnd = absoluteUri.indexOfAny(charArrayOf('/', '?', '#'), "http://".length).let { if (it == -1) absoluteUri.length else it }
+        val hostPort = absoluteUri.substring("http://".length, authorityEnd)
+        val rest = absoluteUri.substring(authorityEnd)
+        val path = when {
+            rest.startsWith("/") -> rest
+            rest.startsWith("?") -> "/$rest"
+            else -> "/"
+        }
         val (host, port) = splitHostPort(hostPort, defaultPort = 80) ?: run {
             sendStatus(client.getOutputStream(), 400, "Bad Request")
             return
@@ -187,7 +194,7 @@ class HttpProxyServer(
 
         val destination = resolveOrReject(client, host) ?: return
         val remote = try {
-            env.outbound.connect(destination, port, CONNECT_TIMEOUT_MS)
+            connectAny(destination, port, CONNECT_TIMEOUT_MS)
         } catch (e: Exception) {
             env.log.w(TAG, "HTTP 전달 실패: ${e.javaClass.simpleName}")
             sendStatus(client.getOutputStream(), 502, "Bad Gateway")
@@ -221,9 +228,10 @@ class HttpProxyServer(
 
     /**
      * 목적지를 풀고 거른다. 막힌 곳이면 403, 이름을 풀지 못했으면 502(403 이면 오타 난 주소가 프록시의 막기처럼 보인다) — 둘 다 까닭을 적은
-     * 본문을 보내고 null. 통과한 **주소 객체**를 돌려준다 — 부르는 쪽이 글로 다시 연결하면 다시 풀려 DNS 재바인딩으로 비켜 갈 수 있다.
+     * 본문을 보내고 null. 통과한 **주소 객체**(여럿이면 차례로 붙어 볼 것까지)를 돌려준다 — 부르는 쪽이 글로 다시 연결하면 다시 풀려 DNS
+     * 재바인딩으로 비켜 갈 수 있다.
      */
-    private fun resolveOrReject(client: Socket, host: String): InetAddress? =
+    private fun resolveOrReject(client: Socket, host: String): Destination.Allowed? =
         when (val verdict = env.destinations.resolve(host)) {
             is Destination.Rejected -> {
                 env.log.w(TAG, "목적지 거절: ${verdict.reason}")
@@ -235,7 +243,7 @@ class HttpProxyServer(
                 sendError(client.getOutputStream(), 502, "Bad Gateway", UNRESOLVED_HELP)
                 null
             }
-            is Destination.Allowed -> verdict.address
+            is Destination.Allowed -> verdict
         }
 
     /**

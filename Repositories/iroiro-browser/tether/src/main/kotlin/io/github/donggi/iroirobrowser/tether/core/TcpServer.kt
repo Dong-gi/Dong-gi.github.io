@@ -52,6 +52,15 @@ class TetherTimings(
     val fileBodyReadMs: Int = 30_000,
     /** 중계의 한 방향이 끝난 뒤 반대 방향을 기다리며 멈춤을 보는 주기([TcpServer.relay]). 기다림 자체에는 시한이 없다. */
     val relayPollMs: Long = 1_000,
+    /**
+     * SOCKS5 의 UDP 묶음을, **손님이** 이 동안 데이터그램을 보내지 않으면 닫는다(원격이 보낸 것은 세지 않는다 — [Socks5Server] 의 UDP
+     * ASSOCIATE 머리말). 묶음은 제어 연결이 닫힐 때 끝나는데(RFC 1928), 손님이 FIN 없이 사라지면(PC 의 Wi-Fi 가 갑자기 끊김) 그 끝이 오지
+     * 않아 묶음이 영영 남는다 — 끊길 때마다 쌓여 상한([Socks5Server.MAX_UDP_ASSOCIATIONS])을 채우면 새 묶음이 모두 거절되고 PC 의 DNS 가
+     * 멎는다. 2분은 NAT 가 UDP 자리를 쥐고 있어야 하는 가장 짧은 시간이다(RFC 4787 REQ-5) — NAT 뒤에서 돌게 만든 프로그램은 그보다 자주
+     * 보내고, tun2proxy 는 흐름이 10초 쉬면 제어 연결을 스스로 닫는다. 더 길게 잡으면 그동안 끊김이 겹칠 때 남은 묶음이 상한을 다시 채운다.
+     * 닫는 때는 이 시간에서 제어 연결을 보는 주기(이 값의 1/4, 5초까지) 안이다.
+     */
+    val udpIdleMs: Long = 120_000,
 )
 
 /** 서버를 세우지 못한(또는 돌던 서버가 내려간) 까닭. 화면의 글은 앱이 고른다(이 모듈은 기계 말만). */
@@ -252,6 +261,29 @@ abstract class TcpServer internal constructor(
         }
     }
 
+    /**
+     * 걸러진 주소들([Destination.Allowed.candidates])에 차례로 붙어 본다 — 첫 주소가 죽어 있어도(여러 주소 가운데 하나가 내려감·이 회선에서
+     * 막힌 IPv6) 다음 주소로 간다. 뒤에 해 볼 주소가 남았으면 [EARLY_CONNECT_TIMEOUT_MS] 까지만 기다린다(브라우저의 중계가 원격 주소를
+     * 차례로 해 보는 것과 같게). 모두 실패하면 마지막 실패를 던진다. 이름을 다시 풀지 않는다 — 모두 이미 걸러진 주소 객체다.
+     * 붙은 주소를 기억하지는 않는다 — 첫 주소가 죽은 이름은 연결마다 그 시한을 한 번 낸다(예전에는 그 연결이 실패했다). 가장 오래 걸리면
+     * 주소 넷에 3+3+3+5초 동안 이 연결의 자리와 스레드를 쥔다.
+     */
+    protected fun connectAny(destination: Destination.Allowed, port: Int, timeoutMs: Int): Socket {
+        val candidates = destination.candidates
+        var failure: Exception? = null
+        for ((index, address) in candidates.withIndex()) {
+            val last = index == candidates.lastIndex
+            try {
+                return env.outbound.connect(address, port, if (last) timeoutMs else minOf(timeoutMs, EARLY_CONNECT_TIMEOUT_MS))
+            } catch (e: Exception) {
+                failure = e
+                // 멈추는 중이면 남은 주소를 해 보지 않는다.
+                if (!isRunning) break
+            }
+        }
+        throw failure ?: IllegalStateException("붙어 볼 주소가 없다")
+    }
+
     /** [src] 에서 [dst] 로 끝까지 옮긴다. 정상 끝(EOF)이면 true, 예외로 끝났으면 false(상대가 끊음·stop() 이 소켓을 닫음 — 정상일 때도 많다). */
     private fun pipe(src: () -> InputStream, dst: () -> OutputStream, onBytes: (Long) -> Unit): Boolean {
         try {
@@ -378,6 +410,10 @@ abstract class TcpServer internal constructor(
 
     private fun serve(client: Socket) {
         try {
+            // FIN 없이 사라진 손님(Wi-Fi 가 갑자기 끊김)을 커널이 알아채게 한다 — 중계는 시한 없이 읽으므로(조용한 연결을 끊지 않으려고) 이것이
+            // 없으면 그 자리와 스레드를 서버를 내릴 때까지 쥔다. 살아 있는 조용한 연결은 탐침에 답하므로 끊기지 않는다(리눅스의 기본은 두
+            // 시간 쉰 뒤 탐침 — 빨리 걷어야 하는 UDP 묶음은 따로 쉬는 시간으로 닫는다, TetherTimings.udpIdleMs).
+            keepAliveQuietly(client)
             handle(client)
         } catch (e: Exception) {
             // 목적지를 남기지 않는다 — 예외의 글에 호스트 이름이 들 수 있다(UnknownHost 등). 종류만.
@@ -395,6 +431,9 @@ abstract class TcpServer internal constructor(
         /** 중계 한 방향의 버퍼. */
         const val RELAY_BUFFER_BYTES = 8192
 
+        /** 뒤에 해 볼 주소가 남은 연결 시도의 시한([connectAny]) — 죽은 첫 주소 하나가 연결 시한을 통째로 쓰지 않게. */
+        const val EARLY_CONNECT_TIMEOUT_MS = 3000
+
         fun namedThreads(tag: String): ThreadFactory {
             val count = AtomicInteger()
             return ThreadFactory { r -> Thread(r, "$tag-${count.incrementAndGet()}").apply { isDaemon = true } }
@@ -408,6 +447,14 @@ abstract class TcpServer internal constructor(
 internal fun closeQuietly(closeable: AutoCloseable?) {
     try {
         closeable?.close()
+    } catch (_: Exception) {
+    }
+}
+
+/** TCP keepalive 를 켠다. 이미 닫혔으면 조용히. */
+internal fun keepAliveQuietly(socket: Socket) {
+    try {
+        socket.keepAlive = true
     } catch (_: Exception) {
     }
 }

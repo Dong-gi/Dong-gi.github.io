@@ -42,8 +42,10 @@ internal class TestDestinations(
         asked += host
         val candidates = names[host] ?: if (looksLiteral(host)) listOf(InetAddress.getByName(host)) else emptyList()
         if (candidates.isEmpty()) return Destination.Unresolved("모르는 이름")
-        val allowed = candidates.firstOrNull { it !in blocked } ?: return Destination.Rejected("막힘")
-        return Destination.Allowed(allowed)
+        // 실제 거르개(DestinationFilter.resolve)처럼 통과한 주소를 차례 그대로 모두 돌려준다 — 서버가 차례로 붙어 본다.
+        val allowed = candidates.filter { it !in blocked }
+        if (allowed.isEmpty()) return Destination.Rejected("막힘")
+        return Destination.Allowed(allowed.first(), allowed.drop(1))
     }
 
     override fun isBlocked(address: InetAddress): Boolean = address in blocked
@@ -191,6 +193,41 @@ internal class UdpEcho : Closeable {
                 }
                 received.incrementAndGet()
                 runCatching { socket.send(DatagramPacket(p.data, p.offset, p.length, p.address, p.port)) }
+            }
+        }
+    }
+
+    override fun close() {
+        socket.close()
+    }
+}
+
+/**
+ * 첫 데이터그램을 받은 뒤, 그것을 보낸 곳으로 [gapMs] 마다 데이터그램을 **스스로 계속** 보내는 UDP 원격 — 손님이 더 보내지 않아도 원격이
+ * 밀어 보내는 흐름. 닫을 때까지 보낸다(받는 쪽이 사라져도). 보낸 횟수를 [pushes] 에 둔다.
+ */
+internal class UdpPusher(private val gapMs: Long) : Closeable {
+    val socket = DatagramSocket(0, LOOPBACK)
+    val port: Int get() = socket.localPort
+    val pushes = AtomicInteger()
+
+    init {
+        thread(isDaemon = true, name = "test-udp-pusher") {
+            val first = DatagramPacket(ByteArray(65535), 65535)
+            try {
+                socket.receive(first)
+            } catch (_: Exception) {
+                return@thread
+            }
+            val payload = "push".toByteArray()
+            while (!socket.isClosed) {
+                runCatching { socket.send(DatagramPacket(payload, payload.size, first.address, first.port)) }
+                pushes.incrementAndGet()
+                try {
+                    Thread.sleep(gapMs)
+                } catch (_: InterruptedException) {
+                    return@thread
+                }
             }
         }
     }

@@ -246,6 +246,9 @@ namespace WebTether
                                                               uint timeout, ref SECURITY_ATTRIBUTES sa);
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool ConnectNamedPipe(SafePipeHandle h, IntPtr overlapped);
+        /// <summary>그 핸들에 걸린 입출력을 끊는다 — 다른 스레드의 동기 읽기·쓰기도(그 호출이 ERROR_OPERATION_ABORTED 로 돌아온다).</summary>
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CancelIoEx(SafePipeHandle h, IntPtr overlapped);
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GetNamedPipeClientProcessId(SafePipeHandle h, out uint pid);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -388,7 +391,7 @@ namespace WebTether
         void Serve(SafePipeHandle h)
         {
             using (var stream = new NamedPipeServerStream(PipeDirection.InOut, false, true, h))
-            using (var timer = new Timer(_ => { try { stream.Dispose(); } catch (Exception) { } }, null, ClientTimeoutMs, Timeout.Infinite))
+            using (var deadline = new PipeDeadline(h, ClientTimeoutMs))
             {
                 try
                 {
@@ -410,7 +413,8 @@ namespace WebTether
                 }
                 catch (Exception ex)
                 {
-                    if (!stopping && log != null) log("파이프 손님 처리 실패: " + ex.GetType().Name);
+                    if (!stopping && log != null)
+                        log(deadline.Expired ? "파이프 손님이 시한(" + ClientTimeoutMs + " ms) 안에 끝내지 않아 끊었습니다" : "파이프 손님 처리 실패: " + ex.GetType().Name);
                 }
             }
         }
@@ -558,6 +562,39 @@ namespace WebTether
     }
 
     /// <summary>
+    /// 파이프 입출력의 시한. 파이프는 읽기 시한을 받지 않고, 이 파이프의 핸들은 동기(겹침 없음)라 다른 스레드에서 스트림을 Dispose 해도
+    /// 막힌 읽기가 풀리지 않는다 — SafeHandle 은 그 읽기가 돌아올 때까지 핸들을 닫지 않는다(11-28 실험: 붙고 아무것도 보내지 않는 손님 하나가
+    /// 끊을 때까지 서버를 묶어 트레이의 모든 요청이 답을 받지 못했다). 그래서 시한이 지나면 CancelIoEx 로 그 핸들의 입출력을 끊는다 —
+    /// 막힌 읽기·쓰기가 던진다. 그 순간 막혀 있지 않았으면 다음 입출력이 다시 막히므로, 걷을 때까지 짧은 주기로 되풀이한다.
+    /// </summary>
+    public sealed class PipeDeadline : IDisposable
+    {
+        const int RepeatMs = 250;
+        readonly SafePipeHandle handle;
+        readonly Timer timer;
+        int expired;
+
+        public PipeDeadline(SafePipeHandle handle, int timeoutMs)
+        {
+            this.handle = handle;
+            timer = new Timer(Fire, null, timeoutMs, RepeatMs);
+        }
+
+        /// <summary>시한이 지났는가 — 끊긴 입출력의 예외가 시한 때문인지 가린다.</summary>
+        public bool Expired { get { return Volatile.Read(ref expired) != 0; } }
+
+        void Fire(object state)
+        {
+            Volatile.Write(ref expired, 1);
+            // 걷은 뒤 늦게 온 부름이면 핸들이 이미 닫혔다(SafeHandle 이 던진다 — 다른 것이 물려받은 번호를 건드리지 않는다).
+            try { PipeNative.CancelIoEx(handle, IntPtr.Zero); }
+            catch (Exception) { }
+        }
+
+        public void Dispose() { timer.Dispose(); }
+    }
+
+    /// <summary>
     /// 묻는 쪽 — 한 번 붙어 요청 하나·답 하나. 서버가 믿을 만한지 먼저 본다(TrustServer — 실제 판은 세션 0 이고 PID 가 SCM 이 아는
     /// 서비스 WebTether 의 PID. 이미지 경로는 보지 않는다 — PID 대조가 그보다 강하다).
     /// 신원 확인 수준(Identification)으로 붙는다 — 서버가 토큰을 읽을 수 있되 가장해 무엇을 열지는 못한다.
@@ -566,6 +603,8 @@ namespace WebTether
     {
         readonly string name;
         public int ConnectTimeoutMs = 2000;
+        /// <summary>요청을 보내고 답을 다 받기까지의 시한(시험이 줄인다).</summary>
+        public int ReplyTimeoutMs = 5000;
         /// <summary>(서버 세션, 서버 PID) → 믿으면 null, 아니면 까닭. 시험 판은 같은 세션을 받는다.</summary>
         public Func<int, int, string> TrustServer = DefaultTrust;
 
@@ -593,6 +632,7 @@ namespace WebTether
         public Dictionary<string, string> Send(Dictionary<string, string> req, out string error)
         {
             error = null;
+            bool expired = false;
             try
             {
                 using (var c = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.None, TokenImpersonationLevel.Identification))
@@ -607,19 +647,23 @@ namespace WebTether
                     }
                     var why = TrustServer((int)ses, (int)pid);
                     if (why != null) { error = why; return null; }
-                    // 파이프는 읽기 시한을 받지 않는다 — 5초가 지나면 닫아 막힌 읽기를 푼다.
-                    using (new Timer(_ => { try { c.Dispose(); } catch (Exception) { } }, null, 5000, Timeout.Infinite))
+                    // 파이프는 읽기 시한을 받지 않는다 — 시한이 지나면 그 핸들의 입출력을 끊어 막힌 읽기를 푼다(PipeDeadline — 닫는 것으로는 풀리지 않는다).
+                    using (var deadline = new PipeDeadline(h, ReplyTimeoutMs))
                     {
-                        PipeMessage.Write(c, req);
-                        return PipeMessage.Read(c);
+                        try
+                        {
+                            PipeMessage.Write(c, req);
+                            return PipeMessage.Read(c);
+                        }
+                        finally { expired = deadline.Expired; }
                     }
                 }
             }
             catch (TimeoutException) { error = "서비스가 답하지 않습니다"; }
-            catch (IOException ex) { error = "서비스와 이야기하지 못했습니다: " + ex.Message; }
+            catch (OperationCanceledException) { error = "서비스가 시간 안에 답하지 않았습니다"; }
+            catch (IOException ex) { error = expired ? "서비스가 시간 안에 답하지 않았습니다" : "서비스와 이야기하지 못했습니다: " + ex.Message; }
             catch (FormatException ex) { error = "서비스의 답이 틀렸습니다: " + ex.Message; }
             catch (UnauthorizedAccessException) { error = "파이프에 닿을 권한이 없습니다"; }
-            catch (ObjectDisposedException) { error = "서비스가 시간 안에 답하지 않았습니다"; }
             catch (InvalidOperationException ex) { error = ex.Message; }
             return null;
         }

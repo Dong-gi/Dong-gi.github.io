@@ -197,11 +197,15 @@ class DestinationFilterTest {
     }
 
     @Test
-    fun 여러_주소로_풀리면_막히지_않는_첫_주소를_주소_객체로_돌려준다() {
+    fun 여러_주소로_풀리면_막히지_않는_주소들을_차례_그대로_주소_객체로_돌려준다() {
         val f = DestinationFilter(
             resolver = { name ->
                 when (name) {
                     "mixed.test" -> arrayOf(ip("10.0.0.5"), ip("93.184.216.34"), ip("1.1.1.1"))
+                    // 같은 주소가 겹치고 통과한 것이 상한보다 많다.
+                    "many.test" -> arrayOf(
+                        ip("192.168.0.9"), ip("93.184.216.34"), ip("93.184.216.34"), ip("1.1.1.1"), ip("8.8.8.8"), ip("9.9.9.9"), ip("8.8.4.4"),
+                    )
                     "private.test" -> arrayOf(ip("192.168.1.1"), ip("127.0.0.1"))
                     "empty.test" -> emptyArray()
                     else -> throw java.net.UnknownHostException(name)
@@ -209,7 +213,14 @@ class DestinationFilterTest {
             },
             localAddresses = { emptyList() },
         )
-        assertEquals(Destination.Allowed(ip("93.184.216.34")), f.resolve("mixed.test"))
+        // 첫 주소로 붙고, 붙지 못하면 나머지를 차례로 해 본다(TcpServer.connectAny) — 막힌 주소는 어디에도 없다.
+        val mixed = f.resolve("mixed.test")
+        assertEquals(Destination.Allowed(ip("93.184.216.34"), listOf(ip("1.1.1.1"))), mixed)
+        assertEquals(listOf(ip("93.184.216.34"), ip("1.1.1.1")), (mixed as Destination.Allowed).candidates)
+        // 겹친 주소는 한 번만, 붙어 볼 주소는 MAX_CANDIDATES 까지.
+        val many = f.resolve("many.test") as Destination.Allowed
+        assertEquals(listOf(ip("93.184.216.34"), ip("1.1.1.1"), ip("8.8.8.8"), ip("9.9.9.9")), many.candidates)
+        assertEquals(DestinationFilter.MAX_CANDIDATES, many.candidates.size)
         assertIs<Destination.Rejected>(f.resolve("private.test"))
         // 풀지 못한 이름은 막은 것이 아니다 — 거절과 따로.
         assertIs<Destination.Unresolved>(f.resolve("empty.test"))

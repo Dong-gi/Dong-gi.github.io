@@ -143,6 +143,18 @@ class SetupAssetsTest {
         assertTrue(bat.contains("if not exist \"%~dp0tun2proxy.exe\"") && bat.contains("if errorlevel 1 pause"))
         assertFalse(bat.contains("enabledelayedexpansion"), "쓰지 않는데 폴더 경로의 ! 를 지운다")
         val mac = String(bytes(SetupBundle.TETHER_PC, "macos-wifi.sh"), Charsets.US_ASCII)
-        assertTrue(mac.contains("trap cleanup EXIT\n") && !mac.contains("trap cleanup EXIT INT"), "정리는 끝날 때 한 번")
+        // 스크립트는 제가 넣지 않은 경로를 지우지 않는다 — tun2proxy 의 --setup 은 사설 프록시 주소(192.168.49.1)에 호스트 경로를 더하지
+        // 않고(공인 주소일 때만), 제가 바꾼 것은 끝날 때 스스로 되돌린다. 걷을 것이 없어 정리 함수와 trap 도 없다.
+        val macCommands = mac.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+        assertTrue(macCommands.none { it.startsWith("route ") || it.startsWith("trap ") || it.startsWith("networksetup ") }, "경로·DNS 를 건드리는 줄")
+        // tun2proxy 는 exec 로 띄운다 — 신호(Ctrl+C·kill)가 tun2proxy 에 바로 닿아 --setup 이 바꾼 것을 되돌린다. --setup 은 macOS 의 DNS 를
+        // 바꾼다(tproxy-config) — 주석은 'DNS 를 건드리지 않는다' 고 적지 않고, 강제로 죽었을 때 되돌리는 명령을 적는다.
+        assertTrue(macCommands.last().startsWith("exec \"\$DIR/tun2proxy\" "), "마지막 줄은 exec: ${macCommands.last()}")
+        assertTrue(mac.contains("networksetup -setdnsservers Wi-Fi Empty") && !mac.contains("never touches the system resolver"), "DNS 주석")
+        // 두 스크립트의 주석은 '--setup 이 프록시의 호스트 경로를 넣어 고리를 막는다' 고 말하지 않는다(사실이 아니다 — Wi-Fi 가 끊기면 고리가 생긴다).
+        for (text in listOf(bat, mac)) {
+            assertFalse(text.contains("automatically adds a host route"), "틀린 주석")
+            assertTrue(text.contains("does NOT add a host route") && text.contains("If the Wi-Fi link drops"), "고리의 조건을 적는다")
+        }
     }
 }

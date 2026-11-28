@@ -7,8 +7,14 @@ import java.util.Collections
 
 /** 목적지 판정의 결과. */
 sealed interface Destination {
-    /** 통과. **[address] 로 연결해야 한다** — 이름을 다시 풀면 DNS 재바인딩에 노출된다. */
-    data class Allowed(val address: InetAddress) : Destination
+    /**
+     * 통과. **[address] 로 연결해야 한다** — 이름을 다시 풀면 DNS 재바인딩에 노출된다. [alternates] 는 같은 풀이에서 함께 통과한 나머지
+     * 주소(차례 그대로)다 — 첫 주소에 붙지 못하면 차례로 해 본다([TcpServer.connectAny]). 모두 이미 걸러진 주소 객체다.
+     */
+    data class Allowed(val address: InetAddress, val alternates: List<InetAddress> = emptyList()) : Destination {
+        /** 붙어 볼 차례 — [address] 다음에 [alternates]. */
+        val candidates: List<InetAddress> get() = listOf(address) + alternates
+    }
 
     /** 막는 곳으로만 풀렸다. [reason] 은 기록용이고 호스트 이름을 싣지 않는다. */
     data class Rejected(val reason: String) : Destination
@@ -86,7 +92,8 @@ class DestinationFilter(
     private var local: LocalRules? = null
 
     /**
-     * 목적지를 풀고 거른다. 여러 주소로 풀리면 막히지 않는 첫 주소를 고른다. 모두 막히면 거절, 풀지 못하면 [Destination.Unresolved].
+     * 목적지를 풀고 거른다. 여러 주소로 풀리면 막히지 않는 것만 차례 그대로 돌려준다([MAX_CANDIDATES] 까지 — 첫 주소가 죽어 있으면 부르는
+     * 쪽이 다음 주소로 간다). 모두 막히면 거절, 풀지 못하면 [Destination.Unresolved].
      *
      * @param host IPv4·IPv6 리터럴 또는 이름
      */
@@ -97,8 +104,9 @@ class DestinationFilter(
             return Destination.Unresolved("이름 풀이 실패")
         }
         if (candidates.isEmpty()) return Destination.Unresolved("풀이 결과 없음")
-        candidates.firstOrNull { !isBlocked(it) }?.let { return Destination.Allowed(it) }
-        return Destination.Rejected("로컬·사설 대역·이 폰과 그 LAN")
+        val allowed = candidates.filter { !isBlocked(it) }.distinct().take(MAX_CANDIDATES)
+        if (allowed.isEmpty()) return Destination.Rejected("로컬·사설 대역·이 폰과 그 LAN")
+        return Destination.Allowed(allowed.first(), allowed.drop(1))
     }
 
     override fun isBlocked(address: InetAddress): Boolean = isBlockedAddress(address) || localRules().blocks(address)
@@ -162,6 +170,12 @@ class DestinationFilter(
 
         /** 인터페이스 목록을 기억하는 시간. */
         const val LOCAL_CACHE_MS = 5_000L
+
+        /**
+         * 이름 하나에서 붙어 볼 주소의 수 — 주소마다 연결 시한을 쓰므로([TcpServer.connectAny]) 주소가 많은 이름 하나가 일꾼을 오래 쥐지
+         * 못하게 묶는다.
+         */
+        const val MAX_CANDIDATES = 4
 
         /**
          * on-link 접두를 막는 인터페이스 이름의 앞머리 — Wi-Fi(`wlan`)·이더넷(`eth`)·Wi-Fi Direct(`p2p`)·모바일 핫스팟(`swlan`·`ap`·`softap`)·

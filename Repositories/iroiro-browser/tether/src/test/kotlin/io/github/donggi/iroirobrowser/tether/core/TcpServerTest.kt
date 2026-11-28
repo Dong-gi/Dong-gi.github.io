@@ -43,6 +43,16 @@ class TcpServerTest {
     }
 
     @Test
+    fun 받은_연결에_TCP_keepalive_를_켠다() {
+        // FIN 없이 사라진 손님을 커널이 알아채게 — 중계는 시한 없이 읽으므로 이것이 없으면 그 자리를 서버를 내릴 때까지 쥔다.
+        val accepted = java.util.concurrent.CopyOnWriteArrayList<Socket>()
+        val server = closer.keep(HoldServer(testEnv(peers = PeerGate { accepted += it; null })))
+        assertTrue(server.start() > 0)
+        held(server.actualPort) // 일꾼이 그 연결을 쥐었다(첫 바이트를 받았다)
+        assertTrue(accepted.single().keepAlive, "일꾼이 받은 소켓의 keepalive")
+    }
+
+    @Test
     fun 받기_고리가_던지면_포트를_놓고_내리고_알린다() {
         // 거르개가 Error 를 던지면 받기 고리 밖으로 나간다(OutOfMemoryError 와 같은 길). 그때 고리만 끝나 포트를 쥔 채 '켜짐' 으로 남으면
         // 안 되고, stop() 도 제 일을 해야 한다.

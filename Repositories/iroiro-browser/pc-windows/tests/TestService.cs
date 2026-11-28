@@ -701,6 +701,98 @@ namespace WebTether.Tests
                 finally { PipeClient.ServicePid = keep; }
             });
 
+            T("파이프의 시한(11-28): 붙고 아무것도 보내지 않는 손님은 ClientTimeoutMs 뒤에 끊고 다음 손님에게 답한다 — 스트림을 닫는 것으로는 막힌 읽기가 풀리지 않는다", () =>
+            {
+                var name = "WebTether-test-" + Guid.NewGuid().ToString("N");
+                var lines = new List<string>();
+                using (var srv = new PipeServer(name, PipeAcl.Build(WindowsIdentity.GetCurrent().User),
+                                                (w, q) => new Dictionary<string, string> { { "ok", "1" }, { "served", "1" } },
+                                                m => { lock (lines) lines.Add(m); }))
+                {
+                    srv.ClientTimeoutMs = 400;
+                    srv.ConsoleSession = () => MySession();
+                    A.True(srv.Start(), "듣기");
+                    using (var silent = new NamedPipeClientStream(".", name, PipeDirection.InOut))
+                    {
+                        silent.Connect(2000); // 붙기만 하고 요청을 보내지 않는다
+                        var sw = Stopwatch.StartNew();
+                        string err;
+                        var r = new PipeClient(name) { TrustServer = (ses, pid) => null }.Send(PipeCommands.Request(PipeCommands.Hello), out err);
+                        A.True(r != null && r.ContainsKey("served"), "조용한 손님이 붙어 있어도 다음 손님이 답을 받음: " + err);
+                        A.True(sw.ElapsedMilliseconds < 4000, "시한 뒤 곧: " + sw.ElapsedMilliseconds + " ms");
+                        lock (lines) A.True(lines.Any(l => l.Contains("시한(400 ms)")), "끊은 까닭을 적음: " + string.Join("|", lines.ToArray()));
+                        // 끊긴 손님 쪽 — 서버가 닫았으므로 읽기가 끝난다
+                        bool closed;
+                        var read = silent.ReadAsync(new byte[4], 0, 4);
+                        try { closed = read.Wait(3000) && read.Result == 0; }
+                        catch (AggregateException) { closed = true; }
+                        A.True(closed, "끊긴 손님은 끝을 읽음");
+                    }
+                }
+            });
+
+            T("파이프의 시한(11-28): 묻는 쪽도 답하지 않는 서버에 묶이지 않는다 — ReplyTimeoutMs 뒤에 '시간 안에 답하지 않았습니다' 로 돌아온다", () =>
+            {
+                // 읽지도 답하지도 않는 서버 — 받기(WaitForConnection)를 부르지 않아도 손님은 만들어진 파이프에 붙는다. 버퍼가 넉넉하면(64 KiB)
+                // 요청은 곧바로 나가고 손님은 **답을 읽는** 데서 막힌다(서비스가 답하지 않는 꼴), 버퍼가 0 이면 요청을 **쓰는** 데서 막힌다
+                // (읽는 서버가 없다). 시한은 둘 다 푼다.
+                foreach (var buffer in new[] { 65536, 0 })
+                {
+                    var what = buffer > 0 ? "답을 읽는 데서 막힘" : "요청을 쓰는 데서 막힘";
+                    var name = "WebTether-test-" + Guid.NewGuid().ToString("N");
+                    using (var mute = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None, buffer, buffer))
+                    {
+                        var c = new PipeClient(name) { TrustServer = (ses, pid) => null, ReplyTimeoutMs = 400 };
+                        var sw = Stopwatch.StartNew();
+                        string err = null;
+                        Dictionary<string, string> r = null;
+                        // 따로 된 스레드에서 묻는다 — 시한이 듣지 않으면 이 시험이 멎지 않고 깨지게(이 블록을 나가며 서버를 닫으면 막힌 손님도 풀린다).
+                        var asking = System.Threading.Tasks.Task.Run(() => { r = c.Send(PipeCommands.Request(PipeCommands.Status), out err); });
+                        A.True(asking.Wait(5000), what + " — 돌아오지 않음(시한이 막힌 입출력을 풀지 못했다)");
+                        A.True(r == null && err != null && err.Contains("시간 안에 답하지"), what + " — 시한으로 돌아옴: " + err);
+                        A.True(sw.ElapsedMilliseconds >= 300 && sw.ElapsedMilliseconds < 4000, what + " — 시한 무렵: " + sw.ElapsedMilliseconds + " ms");
+                    }
+                }
+            });
+
+            T("서비스 몸통: 메시지 고리에서 나온 뜻밖의 예외를 로그에 남기고 고리는 이어 간다(11-28)", () =>
+            {
+                SynchronizationContext svcUi = null;
+                ServiceCore stopped;
+                using (var s = Start("unexpected", null, core =>
+                {
+                    var keep = core.Configure;
+                    core.Configure = ctl => { keep(ctl); svcUi = SynchronizationContext.Current; };
+                }))
+                {
+                    stopped = s.Core;
+                    A.True(s.Core.WatchesUnhandled, "잡히지 않은 예외(일꾼 스레드)의 처리기를 걸어 둠");
+                    A.True(svcUi != null, "서비스 UI 스레드의 문맥");
+                    svcUi.Post(_ => { throw new InvalidOperationException("시험 — 메시지 고리"); }, null);
+                    A.WaitUntil(() => s.Core.Log.Snapshot().Any(l => l.Contains("[오류]") && l.Contains("메시지 고리의 예외") && l.Contains("시험 — 메시지 고리")),
+                                5000, "로그에 남김");
+                    bool alive = false;
+                    svcUi.Post(_ => alive = true, null);
+                    A.WaitUntil(() => alive, 5000, "고리는 이어 감");
+                    A.True(Send(Client(s), PipeCommands.Request(PipeCommands.Status)).ContainsKey("state"), "서비스는 그대로 답함");
+                    // 프로세스를 끝내는 예외의 줄 — 줄바꿈은 한 줄로
+                    s.Core.LogUnexpected("잡히지 않은 예외 — 프로세스가 끝납니다", new InvalidOperationException("첫 줄\r\n둘째 줄"));
+                    A.True(s.Core.Log.Snapshot().Any(l => l.Contains("잡히지 않은 예외 — 프로세스가 끝납니다") && l.Contains("첫 줄 | 둘째 줄")), "한 줄로 적음");
+                }
+                A.True(!stopped.WatchesUnhandled, "멈추면 처리기를 걷음");
+                // 서지 못한 몸통도 처리기를 남기지 않는다(UI 스레드의 준비가 던지면 Start 가 false)
+                var failing = new ServiceCore(AppPaths.Under(TestMain.Scratch("svc-unexpected-fail")), DirPolicy.CurrentUser(), true,
+                                              "WebTether-test-" + Guid.NewGuid().ToString("N"), new FakePrompt(), new FakeSessions())
+                {
+                    PipeForCurrentUser = true,
+                    Configure = ctl => { throw new InvalidOperationException("시험 — 서지 못함"); },
+                };
+                string startErr;
+                A.True(!failing.Start(out startErr) && startErr != null && startErr.Contains("시험 — 서지 못함"), "서지 못함: " + startErr);
+                A.True(!failing.WatchesUnhandled, "서지 못했으면 처리기를 걷음");
+                failing.Stop(200); // 상태 폴더를 놓는다 — UI 스레드가 이미 끝나 끊기를 기다릴 것이 없다(시한만큼만 기다린다)
+            });
+
             T("서비스 몸통: 파이프 이름을 남이 먼저 잡았으면 다시 해 보고, 놓이면 연다", () =>
             {
                 var name = "WebTether-test-" + Guid.NewGuid().ToString("N");

@@ -11,6 +11,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * SOCKS5 서버(RFC 1928). **포트 [BASE_PORT](1080) 하나에만** 묶는다 — PC 의 tun2proxy 가 이 포트로 PC 의 트래픽을 통째로 보낸다.
@@ -107,10 +108,11 @@ class Socks5Server internal constructor(
                 sendReply(client.getOutputStream(), REP_HOST_UNREACHABLE)
                 return
             }
-            is Destination.Allowed -> verdict.address
+            is Destination.Allowed -> verdict
         }
         val remote = try {
-            env.outbound.connect(destination, port, CONNECT_TIMEOUT_MS)
+            // 통과한 주소가 여럿이면 차례로 붙어 본다(첫 주소가 죽어 있어도 다음으로 — TcpServer.connectAny).
+            connectAny(destination, port, CONNECT_TIMEOUT_MS)
         } catch (e: Exception) {
             env.log.w(TAG, "연결 실패: ${e.javaClass.simpleName}")
             sendReply(client.getOutputStream(), REP_CONN_REFUSED)
@@ -143,6 +145,11 @@ class Socks5Server internal constructor(
      *
      * BND.ADDR/PORT 로는 `clientFacing` 의 주소·포트를 답한다. 묶음 하나가 스레드 셋(이 일꾼 + 두 방향)과 64 KiB 버퍼 둘을 쓴다 — 동시 묶음은
      * [MAX_UDP_ASSOCIATIONS] 까지, 셋째 스레드는 [ThreadBudget] 에서 하나 더 쥔다(못 쥐면 일반 실패로 답한다).
+     *
+     * 묶음은 제어 연결이 닫히면 끝난다. 손님이 FIN 없이 사라졌을 때(그 끝이 오지 않는다)를 위해 **손님이
+     * [TetherTimings.udpIdleMs] 동안 데이터그램을 보내지 않으면 닫는다** — 그러지 않으면 PC 의 Wi-Fi 가 끊길 때마다 묶음이 남아 상한을 채운다.
+     * **원격이 보낸 것은 세지 않는다**: 세면 사라진 손님의 묶음을 원격(이나 `remoteFacing` 의 포트를 맞힌 남)이 계속 보내 끝없이 붙들 수
+     * 있다(RFC 4787 4.3 이 NAT 의 inbound refresh 에 적은 위험 — REQ-6 도 손님 쪽에서 나가는 것으로 살리는 것만 요구한다).
      *
      * ## 남는 한계
      *
@@ -207,23 +214,38 @@ class Socks5Server internal constructor(
                     (relayPort shr 8).toByte(), (relayPort and 0xFF).toByte(),
                 ),
             )
-            client.soTimeout = 0
+            // 제어 연결의 읽기는 짧은 시한으로 되풀이한다 — 그 사이사이 묶음이 쉬었는지 본다(아래). 주기는 쉬는 시간의 1/4,
+            // UDP_CONTROL_POLL_MS 까지 — 닫는 때가 쉬는 시간에서 그 주기 넘게 늦지 않는다.
+            val idleMs = env.timings.udpIdleMs
+            client.soTimeout = (idleMs / 4).coerceIn(1, UDP_CONTROL_POLL_MS.toLong()).toInt()
 
             // 손님의 UDP 출발 포트. 주소는 고정이고 포트만 첫 패킷에서 배운다. 두 스레드가 함께 읽고 쓴다.
             val clientPort = AtomicInteger(-1)
+            // 손님이 마지막으로 데이터그램을 보낸 때 — 쉬는 묶음을 닫는 데 쓴다(원격이 보낸 것은 세지 않는다 — 머리말).
+            val lastFromClientMs = AtomicLong(env.nowMs())
 
             val toRemote = background("socks5-udp-out-$relayPort") {
-                relayClientToRemote(clientFacing, remoteFacing, clientAddress, clientPort)
+                relayClientToRemote(clientFacing, remoteFacing, clientAddress, clientPort, lastFromClientMs)
             }
             val toClient = background("socks5-udp-in-$relayPort") {
                 relayRemoteToClient(clientFacing, remoteFacing, clientAddress, clientPort)
             }
 
-            // TCP 제어 연결이 닫힐 때까지 막힌다. 닫히면 소켓을 닫아 두 중계를 멈춘다(머리를 읽은 그 스트림 — 버퍼에 남은 것도 버린다).
-            try {
-                while (control.read() != -1) { // keepalive 바이트를 버린다
+            // TCP 제어 연결이 닫힐 때까지 기다린다. 닫히면 소켓을 닫아 두 중계를 멈춘다(머리를 읽은 그 스트림 — 버퍼에 남은 것도 버린다).
+            // 손님이 FIN 없이 사라지면(PC 의 Wi-Fi 가 갑자기 끊김) 그 끝이 오지 않는다 — 손님이 TetherTimings.udpIdleMs 동안 데이터그램을
+            // 보내지 않으면 죽은 묶음으로 보고 닫는다(그러지 않으면 끊길 때마다 묶음이 쌓여 상한을 채우고 PC 의 DNS 가 멎는다).
+            while (true) {
+                try {
+                    if (control.read() == -1) break // 그 밖의 바이트(keepalive)는 버린다
+                } catch (_: SocketTimeoutException) {
+                    if (!isRunning) break
+                    if (env.nowMs() - lastFromClientMs.get() >= idleMs) {
+                        env.log.i(TAG, "쉬는 UDP 묶음을 닫았다")
+                        break
+                    }
+                } catch (_: Exception) {
+                    break
                 }
-            } catch (_: Exception) {
             }
 
             clientFacing.close()
@@ -243,6 +265,7 @@ class Socks5Server internal constructor(
         remoteFacing: DatagramSocket,
         clientAddress: InetAddress,
         clientPort: AtomicInteger,
+        lastFromClientMs: AtomicLong,
     ) {
         val buf = ByteArray(UDP_BUF_SIZE)
         val pkt = DatagramPacket(buf, buf.size)
@@ -266,6 +289,8 @@ class Socks5Server internal constructor(
             } else if (pkt.port != learned) {
                 continue
             }
+            // 그 손님이 보낸 것만 '살아 있음' 으로 친다(다른 출발지의 패킷이 죽은 묶음을 붙들지 못하게).
+            lastFromClientMs.set(env.nowMs())
 
             val request = parseUdpHeader(pkt) ?: continue
             val dstAddr = when (val destination = request.destination) {
@@ -285,7 +310,10 @@ class Socks5Server internal constructor(
         }
     }
 
-    /** 원격 → 손님. [remoteFacing] 에 온 것은 뜻으로 답이다. 손님의 포트를 아직 모르면 보낼 곳이 없어 버린다. */
+    /**
+     * 원격 → 손님. [remoteFacing] 에 온 것은 뜻으로 답이다. 손님의 포트를 아직 모르면 보낼 곳이 없어 버린다. 여기를 지나간 것은 묶음의
+     * '살아 있음' 으로 치지 않는다(원격이 죽은 묶음을 붙들지 못하게 — [handleUdpAssociate] 의 머리말).
+     */
     private fun relayRemoteToClient(
         clientFacing: DatagramSocket,
         remoteFacing: DatagramSocket,
@@ -426,6 +454,9 @@ class Socks5Server internal constructor(
 
         /** UDP 받기의 폴링 주기 — 소켓이 닫혔는지 보려면 받기가 때때로 풀려야 한다. */
         private const val UDP_POLL_TIMEOUT_MS = 2000
+
+        /** UDP 묶음의 제어 연결을 읽는 시한의 상한 — 이 주기(쉬는 시간이 짧으면 그 1/4)로 묶음이 쉬었는지 본다(쉬는 시간은 [TetherTimings.udpIdleMs]). */
+        private const val UDP_CONTROL_POLL_MS = 5000
 
         /** UDP 이름 목적지의 풀이를 믿는 시간. */
         private const val UDP_DNS_TTL_MS = 60_000L

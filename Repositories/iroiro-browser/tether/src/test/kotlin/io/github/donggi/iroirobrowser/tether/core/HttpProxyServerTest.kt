@@ -95,6 +95,52 @@ class HttpProxyServerTest {
     }
 
     @Test
+    fun 경로_없이_질의나_조각이_바로_붙은_절대_URI() {
+        // 호스트는 `/`·`?`·`#` 가운데 먼저 나오는 것 앞까지다 — `/` 로만 찾으면 질의까지 호스트로 읽어 이름 풀이에 실패하거나(502) 포트를
+        // 읽지 못했다(400).
+        val origin = closer.keep(OriginServer())
+        val names = TestDestinations(names = mapOf("origin.test" to listOf(LOOPBACK)))
+        val p = proxy(testEnv(destinations = names))
+        assertEquals(200, rawHttp(p.actualPort, ascii("GET http://origin.test:${origin.port}?x=1&y=/z HTTP/1.1\r\n\r\n")).status)
+        assertEquals(200, rawHttp(p.actualPort, ascii("GET http://origin.test:${origin.port}#top HTTP/1.1\r\n\r\n")).status)
+        assertEquals(listOf("origin.test", "origin.test"), names.asked.toList(), "호스트만 푼다")
+        assertTrue(origin.heads[0].startsWith("GET /?x=1&y=/z HTTP/1.1\r\n"), origin.heads[0])
+        assertTrue(origin.heads[0].contains("\r\nHost: origin.test:${origin.port}\r\n"), "채운 Host 에 질의가 섞이지 않는다")
+        assertTrue(origin.heads[1].startsWith("GET / HTTP/1.1\r\n"), "조각은 서버로 가지 않는다: " + origin.heads[1])
+    }
+
+    @Test
+    fun 첫_주소에_붙지_못하면_통과한_다음_주소로_전달하고_터널을_잇는다() {
+        val origin = closer.keep(OriginServer("via-second"))
+        val echo = closer.keep(EchoServer())
+        val dead = InetAddress.getByName("127.0.0.2")
+        val names = TestDestinations(names = mapOf("multi.test" to listOf(dead, LOOPBACK)))
+        val dialed = java.util.concurrent.CopyOnWriteArrayList<InetAddress>()
+        val firstFails = object : Outbound {
+            override fun connect(address: InetAddress, port: Int, timeoutMs: Int): Socket {
+                dialed += address
+                if (address == dead) throw java.net.ConnectException("시험 — 죽은 주소")
+                return Outbound.DIRECT.connect(address, port, timeoutMs)
+            }
+
+            override fun openUdp() = Outbound.DIRECT.openUdp()
+        }
+        val p = proxy(testEnv(destinations = names, outbound = firstFails))
+        val reply = rawHttp(p.actualPort, ascii("GET http://multi.test:${origin.port}/ HTTP/1.1\r\n\r\n"))
+        assertEquals(200, reply.status)
+        assertEquals("via-second", reply.text)
+        assertEquals(listOf(dead, LOOPBACK), dialed.toList(), "통과한 주소를 차례로")
+        // CONNECT 도 같은 길이다.
+        Socket(LOOPBACK, p.actualPort).use { s ->
+            s.soTimeout = 5000
+            s.getOutputStream().write(ascii("CONNECT multi.test:${echo.port} HTTP/1.1\r\n\r\n"))
+            assertTrue(readHead(s.getInputStream()).startsWith("HTTP/1.1 200"))
+            s.getOutputStream().write(ascii("t"))
+            assertEquals('t'.code, s.getInputStream().read())
+        }
+    }
+
+    @Test
     fun 스머글링의_재료와_틀린_요청은_400() {
         val origin = closer.keep(OriginServer())
         val p = proxy()
