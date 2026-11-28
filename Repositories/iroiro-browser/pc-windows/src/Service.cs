@@ -225,7 +225,7 @@ namespace WebTether
                     // Wi-Fi 가 끊기는 알림 — 연결 중이면 곧바로 핫스팟을 보고 내린다(경로 고리를 줄이려고, Controller.WlanGoingDown). 읽기만 하는 알림이다.
                     IDisposable wlan = null;
                     try { wlan = WlanWatch((g, what) => Post(() => ctl.WlanGoingDown(g, what))); }
-                    catch (Exception ex) { Log.Write("Wi-Fi", "Wi-Fi 끊김 알림을 받지 못합니다 — " + ex.Message); }
+                    catch (Exception ex) { Log.Write("Wi-Fi", "Wi-Fi 끊김 알림 없이 주소 바뀜 알림과 1초 점검으로 갑니다(" + ex.Message + ")"); }
                     appCtx = new ApplicationContext();
                     ready.Set();
                     try { Application.Run(appCtx); }

@@ -336,6 +336,50 @@ namespace WebTether
             return first;
         }
 
+        /// <summary>
+        /// 경로 고리 감지가 줄을 잡았을 때 — 폰(프록시 주소)으로 가는 길이 지금도 Wi-Fi 인가. 그대로면 null, 바뀌었으면(길 없음·TUN·
+        /// 192.168.49.x 주소가 없는 어댑터) 그 까닭. 그 자리에서(출력 스레드) 부르는 막는 호출이다 — 경로 표 하나와 어댑터 목록 하나.
+        /// 인터페이스에 묶인 소켓(Windows 의 인터페이스별 점검 등)은 경로 표와 상관없이 TUN 으로 나갈 수 있어, 줄만으로는 고리라고 할 수 없다.
+        /// </summary>
+        public static string PhoneRouteBroken(string proxyHost, string tunName)
+        {
+            IPAddress ip;
+            if (!LoopGuard.TryV4(proxyHost ?? "", out ip)) return "프록시 주소가 IPv4 가 아님";
+            uint best;
+            int b = GetBestInterface(BitConverter.ToUInt32(ip.GetAddressBytes(), 0), out best) == 0 ? (int)best : -1;
+            int tun = IfIndexOf(tunName);
+            return RouteVerdict(b, tun, b < 0 || b == tun ? null : HasGuestAddress(b));
+        }
+
+        /// <summary>판정만(순수 — 시험한다). best: 폰으로 가는 어댑터 번호(-1 = 길 없음), tun: TUN 의 번호(-1 = 모름),
+        /// bestHasGuest: 그 어댑터가 켜져 있고 192.168.49.2–254 주소를 가졌는가(null = 켜진 어댑터가 아님).</summary>
+        public static string RouteVerdict(int best, int tun, bool? bestHasGuest)
+        {
+            if (best < 0) return "폰으로 가는 길이 없음";
+            if (tun >= 0 && best == tun) return "폰으로 가는 길이 TUN(" + best + ")";
+            if (bestHasGuest == null) return "폰으로 가는 길의 어댑터(" + best + ")가 켜져 있지 않음";
+            if (bestHasGuest == false) return "폰으로 가는 길의 어댑터(" + best + ")에 192.168.49.x 주소가 없음";
+            return null;
+        }
+
+        /// <summary>그 IPv4 번호의 켜진 어댑터가 192.168.49.2–254 주소를 가졌는가(켜진 어댑터가 아니면 null).</summary>
+        static bool? HasGuestAddress(int ifIndex)
+        {
+            foreach (var ni in SafeInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                IPInterfaceProperties props;
+                int idx;
+                try { props = ni.GetIPProperties(); idx = props.GetIPv4Properties().Index; }
+                catch (Exception) { continue; }
+                if (idx != ifIndex) continue;
+                foreach (var ua in props.UnicastAddresses)
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork && IsHotspotGuest(ua.Address)) return true;
+                return false;
+            }
+            return null;
+        }
+
         public static bool IsHotspotGuest(IPAddress a)
         {
             var b = a.GetAddressBytes();

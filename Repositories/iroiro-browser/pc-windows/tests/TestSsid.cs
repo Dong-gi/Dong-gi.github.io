@@ -192,6 +192,7 @@ namespace WebTether.Tests
             {
                 var f = new ChattyFactory(false);
                 var r = Make("loop", new Settings { ReconnectInterval = 3, ReconnectMax = 1, Verbosity = "warn" }, null, f);
+                r.C.PhoneRouteBroken = (h, t) => "폰으로 가는 길이 TUN(49)"; // Wi-Fi 가 끊겨 길이 TUN 으로 바뀐 때
                 Run(r.C.ConnectAsync());
                 A.Eq(1, f.Starts, "띄움");
                 A.True(f.CommandLines[0].Contains("--verbosity info"), "info 로 띄움: " + f.CommandLines[0]);
@@ -213,6 +214,7 @@ namespace WebTether.Tests
                 // 끊는 중(핫스팟 사라짐 — Ctrl+C 를 기다림)에 고리가 보이면 기다리지 않고 끝낸다
                 var g = new ChattyFactory(true);
                 var s = Make("loop-stopping", null, null, g);
+                s.C.PhoneRouteBroken = (h, t) => "폰으로 가는 길이 없음";
                 Run(s.C.ConnectAsync());
                 var slow = (SlowChild)g.Last;
                 s.C.NetworkQuietSeconds = 0;
@@ -225,6 +227,55 @@ namespace WebTether.Tests
                 A.True(sw.ElapsedMilliseconds < Controller.StopGraceMs, "Ctrl+C 의 시한(" + Controller.StopGraceMs + " ms)을 기다리지 않음: " + sw.ElapsedMilliseconds);
                 A.WaitUntil(() => s.C.State == TetherState.Waiting, 5000, "상태는 핫스팟 사라짐이 정함 — " + s.C.Detail);
                 A.True(s.C.Detail.Contains("핫스팟"), s.C.Detail);
+            });
+
+            T("경로 고리 오탐(11-28 사용자 기기): 줄을 잡아도 폰으로 가는 길이 그대로 Wi-Fi 면 끊지 않는다(인터페이스에 묶인 연결 — 10분에 한 줄), 길이 TUN 으로 바뀌면 그때 곧바로 끊는다", () =>
+            {
+                var f = new ChattyFactory(false);
+                var r = Make("loop-bound", null, null, f);
+                string verdict = null;
+                string seenHost = null, seenTun = null;
+                int checks = 0;
+                r.C.PhoneRouteBroken = (h, t) => { Interlocked.Increment(ref checks); seenHost = h; seenTun = t; return verdict; };
+                Run(r.C.ConnectAsync());
+                var child = (DryRunChild)f.Last;
+                const string H = "[2026-11-28T08:16:47Z INFO  tun2proxy] ";
+                f.Say(H + "Beginning #37 TCP 10.0.0.33:58041 -> 10.0.0.1:53");
+                A.Eq(0, checks, "고리 줄이 아니면 길을 보지 않음");
+                for (int i = 0; i < 5; i++)
+                {
+                    f.Say(H + "Beginning #" + (38 + i) + " TCP 10.0.0.33:" + (58043 + i) + " -> 192.168.49.1:8282"); // 사용자 로그의 꼴
+                    f.Say(H + "Beginning #" + (60 + i) + " TCP 10.0.0.33:" + (59043 + i) + " -> 192.168.49.1:1080");
+                }
+                Thread.Sleep(300);
+                A.True(!child.HasExited && r.C.ChildRunning, "길이 그대로 Wi-Fi 면 끊지 않음");
+                A.Eq(10, checks, "잡은 줄마다 그 자리에서 길을 봄");
+                A.True(seenHost == "192.168.49.1" && seenTun == new Settings().TunName, "프록시 주소와 TUN 이름으로 봄: " + seenHost + " " + seenTun);
+                Func<string, int> count = k => { lock (r.Log) return r.Log.Count(l => l.Contains(k)); };
+                A.Eq(1, count("인터페이스에 묶인 연결(고리 아님) — 무시"), "무시 줄은 묶어서 한 줄");
+                A.Eq(0, count("경로 고리를 막으려고"), "고리로 적지 않음");
+                // 그 뒤 Wi-Fi 가 실제로 끊겨 길이 TUN 으로 — 그때는 곧바로 끊는다(8282 든 1080 이든)
+                verdict = "폰으로 가는 길이 TUN(49)";
+                f.Say(H + "Beginning #90 TCP 10.0.0.33:60000 -> 192.168.49.1:8282");
+                A.WaitUntil(() => child.HasExited, 3000, "길이 TUN 이면 곧바로 끊음");
+                A.WaitUntil(() => count("경로 고리를 막으려고") == 1, 3000, "고리로 적음");
+                lock (r.Log) A.True(r.Log.Any(l => l.Contains("경로 고리를 막으려고") && l.Contains("폰으로 가는 길이 TUN(49)")), "까닭을 함께 적음");
+                // 길을 확인하지 못하면(던짐) 고리로 본다 — 예전처럼 끊는 쪽
+                var g = new ChattyFactory(false);
+                var x = Make("loop-check-throws", null, null, g);
+                x.C.PhoneRouteBroken = (h, t) => { throw new InvalidOperationException("시험"); };
+                Run(x.C.ConnectAsync());
+                var xc = (DryRunChild)g.Last;
+                g.Say(H + "Beginning #1 TCP 10.0.0.33:1 -> 192.168.49.1:1080");
+                A.WaitUntil(() => xc.HasExited, 3000, "확인하지 못하면 끊음");
+                // 판정 — 길 없음·TUN·켜지지 않은 어댑터·192.168.49.x 주소 없음이면 까닭, Wi-Fi(주소 있음)면 null
+                A.True(NetState.RouteVerdict(-1, 49, null) != null, "길 없음");
+                A.True(NetState.RouteVerdict(49, 49, null).Contains("TUN(49)"), "TUN");
+                A.True(NetState.RouteVerdict(9, 49, null) != null, "켜지지 않은 어댑터");
+                A.True(NetState.RouteVerdict(9, 49, false) != null, "주소 없는 어댑터");
+                A.Eq((string)null, NetState.RouteVerdict(9, 49, true), "Wi-Fi(192.168.49.x 주소) — 그대로");
+                A.Eq((string)null, NetState.RouteVerdict(9, -1, true), "TUN 번호를 몰라도 Wi-Fi 면 그대로");
+                A.True(NetState.RouteVerdict(9, 9, true) != null, "주소가 있어도 그 번호가 TUN 이면 TUN");
             });
 
             T("앞서 내리기(11-28): 연결 중의 주소 바뀜·Wi-Fi 끊김 알림이면 Tick 없이 곧바로 핫스팟을 보고 사라졌으면 내린다 — 핫스팟이 그대로면(TUN 자신의 알림) 그대로, 다른 어댑터의 Wi-Fi 알림은 보지 않음", () =>

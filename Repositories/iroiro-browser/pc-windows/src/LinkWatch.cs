@@ -190,7 +190,7 @@ namespace WebTether
                 {
                     WlanCloseHandle(handle, IntPtr.Zero);
                     handle = IntPtr.Zero;
-                    throw new InvalidOperationException("WlanRegisterNotification " + rc);
+                    throw new InvalidOperationException("WlanRegisterNotification " + rc + (rc == 5 ? " — 접근 거부" : ""));
                 }
             }
 
