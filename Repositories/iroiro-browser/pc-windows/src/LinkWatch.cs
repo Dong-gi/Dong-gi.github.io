@@ -15,11 +15,22 @@ namespace WebTether
     /// env_logger 0.11 의 기본 머리 '[<UTC 초까지> INFO  tun2proxy] '(때·5칸으로 채운 수준·대상, 대상은 lib.rs 의 모듈 경로) 바로 뒤에
     /// 'Beginning #<번호> <TCP|UDP> <출발> -> <목적지>'(lib.rs 의 log::info!("Beginning {session_info}"), SessionInfo 의 꼴 '#{id} {protocol} {src} -> {dst}')
     /// 이고 그 뒤에 아무것도 없는 줄. 주소는 점 넷의 십진 IPv4(칸마다 0–255, 앞의 0 없음)와 대괄호 IPv6 만, 포트는 1–65535(앞의 0 없음).
-    /// 포트는 견주지 않는다 — TUN 으로 폰 주소에 가는 세션은 어느 포트든(1080 의 고리, UDP 묶음의 포트, 시스템 프록시의 8282) on-link
-    /// 경로가 빠졌다는 뜻이다(그 경로가 있으면 /24 가 TUN 의 /0 을 이긴다).
+    /// 포트는 견주지 않는다 — 고리는 1080 뿐 아니라 UDP 묶음의 포트로도 생긴다.
+    /// **이 줄만으로는 고리가 아니다** — 경로 표로 가는 연결이면 on-link 경로가 빠졌다는 뜻이지만(그 경로가 있으면 /24 가 TUN 의 /0 을
+    /// 이긴다), 인터페이스에 묶인 소켓은 경로 표와 상관없이 TUN 으로 나간다(11-28 사용자 기기 — Wi-Fi 가 그대로인데 시스템 프록시의
+    /// 8282 로 가는 세션이 TUN 에 들어왔다). 고리인지는 부르는 쪽이 폰으로 가는 길을 따로 보고 정한다(Controller 의 출력 듣개 —
+    /// NetState.PhoneRouteBroken).
     /// </summary>
     public static class LoopGuard
     {
+        /// <summary>
+        /// 이 줄 꼴을 확인한 tun2proxy 판. 내장 판(Embedded.Tun2proxyVersion)을 올리면 시험이 이 값과 견줘 멈춘다 — 새 판의 로그 줄
+        /// (env_logger 의 머리와 'Beginning …')이 그대로인지 본 뒤에 함께 올린다. 줄 꼴이 달라져도 시험에 박아 둔 줄은 그대로 통과하고
+        /// 감지만 조용히 꺼지기 때문이다. 올릴 때 판 번호를 적어 둔 글(이 파일의 머리말, 시험 TestSsid.cs 의 줄 설명, CLAUDE.md 의
+        /// 'Wi-Fi 가 끊길 때 — 경로 고리')도 함께 고친다.
+        /// </summary>
+        public const string VerifiedWith = "0.8.7";
+
         const string Tail = " INFO  tun2proxy] Beginning #";
 
         /// <summary>프록시 주소로 가는 세션이면 '프로토콜 목적지'(로그에 적을 것), 아니면 null. 프록시 주소가 IP 글자가 아니면 늘 null.</summary>

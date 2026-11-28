@@ -492,7 +492,7 @@ namespace WebTether.Tests
                 all.Add(new OtherHelpers.Proc { Pid = 702, Session = my, Image = @"C:\Users\x\Downloads\old\WebTether.exe" });
                 all.Add(new OtherHelpers.Proc { Pid = 703, Session = my, Image = null });                              // 관리자 — 읽지 못함
                 all.Add(new OtherHelpers.Proc { Pid = 704, Session = my, Image = @"C:\Program Files\WebTether\WebTether.exe" }); // 세션 0 이 아님
-                A.Eq("702,703,704", string.Join(",", OtherHelpers.Blocking(all, myPid, me, 700, same).Select(p => p.Pid.ToString()).ToArray()), "옛 판·못 읽음·세션 1");
+                A.Eq("702,703,704", string.Join(",", OtherHelpers.Blocking(all, myPid, me, 700, same).Select(p => p.Pid.ToString()).ToArray()), "옛 판·못 읽음·세션 0 이 아닌 설치본");
                 A.Eq("700,702,703,704", string.Join(",", OtherHelpers.Blocking(all, myPid, me, 0, same).Select(p => p.Pid.ToString()).ToArray()), "SCM PID 를 모르면 서비스도 막음으로");
                 // Check — 가짜 목록과 서비스 PID(실제 프로세스·SCM 을 보지 않는다)
                 var keepL = OtherHelpers.Lister;

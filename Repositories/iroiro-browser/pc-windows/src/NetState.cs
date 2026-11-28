@@ -338,45 +338,82 @@ namespace WebTether
 
         /// <summary>
         /// 경로 고리 감지가 줄을 잡았을 때 — 폰(프록시 주소)으로 가는 길이 지금도 Wi-Fi 인가. 그대로면 null, 바뀌었으면(길 없음·TUN·
-        /// 192.168.49.x 주소가 없는 어댑터) 그 까닭. 그 자리에서(출력 스레드) 부르는 막는 호출이다 — 경로 표 하나와 어댑터 목록 하나.
-        /// 인터페이스에 묶인 소켓(Windows 의 인터페이스별 점검 등)은 경로 표와 상관없이 TUN 으로 나갈 수 있어, 줄만으로는 고리라고 할 수 없다.
+        /// 192.168.49.x 주소가 없는 어댑터) 그 까닭, 확인하지 못해도(어댑터 목록을 읽지 못함) 까닭 — 끊는 쪽이다.
+        /// 그 자리에서(출력 스레드) 부르는 막는 호출이다 — 경로 표에 한 번 묻고(GetBestInterface — 길이 없으면 거기서 끝) 어댑터 목록을
+        /// 한 번 읽는다. 인터페이스에 묶인 소켓은 경로 표와 상관없이 TUN 으로 나갈 수 있어, 줄만으로는 고리라고 할 수 없다.
         /// </summary>
         public static string PhoneRouteBroken(string proxyHost, string tunName)
         {
             IPAddress ip;
             if (!LoopGuard.TryV4(proxyHost ?? "", out ip)) return "프록시 주소가 IPv4 가 아님";
             uint best;
-            int b = GetBestInterface(BitConverter.ToUInt32(ip.GetAddressBytes(), 0), out best) == 0 ? (int)best : -1;
-            int tun = IfIndexOf(tunName);
-            return RouteVerdict(b, tun, b < 0 || b == tun ? null : HasGuestAddress(b));
+            uint rc = GetBestInterface(BitConverter.ToUInt32(ip.GetAddressBytes(), 0), out best);
+            if (rc != 0) return RouteVerdict(-1, -1, null) + "(GetBestInterface " + rc + ")";
+            NetworkInterface[] all;
+            try { all = NetworkInterface.GetAllNetworkInterfaces(); }
+            catch (NetworkInformationException ex) { return "어댑터 목록을 읽지 못함(" + ex.ErrorCode + ")"; }
+            int tun;
+            bool? guest;
+            Survey(Facts(all), tunName, (int)best, out tun, out guest);
+            return RouteVerdict((int)best, tun, guest);
+        }
+
+        /// <summary>어댑터 하나에서 길 판정이 보는 것(Survey 의 입력 — 시험이 짓는다).</summary>
+        public struct AdapterFact
+        {
+            public string Name;
+            public bool Up;
+            /// <summary>IPv4 번호(읽지 못하면 -1).</summary>
+            public int Index;
+            /// <summary>192.168.49.2–254 주소를 가졌는가.</summary>
+            public bool Guest;
+        }
+
+        static List<AdapterFact> Facts(NetworkInterface[] all)
+        {
+            var list = new List<AdapterFact>(all.Length);
+            foreach (var ni in all)
+            {
+                var f = new AdapterFact { Name = ni.Name, Up = ni.OperationalStatus == OperationalStatus.Up, Index = -1 };
+                try
+                {
+                    var props = ni.GetIPProperties();
+                    int idx = props.GetIPv4Properties().Index;
+                    foreach (var ua in props.UnicastAddresses)
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork && IsHotspotGuest(ua.Address)) { f.Guest = true; break; }
+                    f.Index = idx; // 주소까지 읽은 뒤에 — 읽다 던진 어댑터는 '번호 모름' 으로 남는다(주소 없는 Wi-Fi 로 읽지 않게)
+                }
+                catch (NetworkInformationException) { }
+                list.Add(f);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 어댑터 목록을 한 번 훑어(순수 — 시험한다) TUN(이름, 대소문자 무시)의 번호(없거나 번호를 모르면 -1)와, best 번호의 켜진 어댑터가
+        /// 192.168.49.2–254 주소를 가졌는가(그런 켜진 어댑터가 없으면 null)를 낸다. 번호를 모르는 어댑터는 보지 않는다.
+        /// </summary>
+        public static void Survey(IEnumerable<AdapterFact> all, string tunName, int best, out int tun, out bool? bestHasGuest)
+        {
+            tun = -1;
+            bestHasGuest = null;
+            foreach (var a in all)
+            {
+                if (a.Index < 0) continue;
+                if (tun < 0 && string.Equals(a.Name, tunName, StringComparison.OrdinalIgnoreCase)) tun = a.Index;
+                if (bestHasGuest == null && a.Up && a.Index == best) bestHasGuest = a.Guest;
+            }
         }
 
         /// <summary>판정만(순수 — 시험한다). best: 폰으로 가는 어댑터 번호(-1 = 길 없음), tun: TUN 의 번호(-1 = 모름),
-        /// bestHasGuest: 그 어댑터가 켜져 있고 192.168.49.2–254 주소를 가졌는가(null = 켜진 어댑터가 아님).</summary>
+        /// bestHasGuest: 그 번호의 켜진 어댑터가 192.168.49.2–254 주소를 가졌는가(null = 그런 켜진 어댑터를 찾지 못함 — 꺼졌거나
+        /// 목록에 없거나 읽지 못했다).</summary>
         public static string RouteVerdict(int best, int tun, bool? bestHasGuest)
         {
             if (best < 0) return "폰으로 가는 길이 없음";
             if (tun >= 0 && best == tun) return "폰으로 가는 길이 TUN(" + best + ")";
-            if (bestHasGuest == null) return "폰으로 가는 길의 어댑터(" + best + ")가 켜져 있지 않음";
+            if (bestHasGuest == null) return "폰으로 가는 길의 어댑터(" + best + ")를 켜진 어댑터에서 찾지 못함";
             if (bestHasGuest == false) return "폰으로 가는 길의 어댑터(" + best + ")에 192.168.49.x 주소가 없음";
-            return null;
-        }
-
-        /// <summary>그 IPv4 번호의 켜진 어댑터가 192.168.49.2–254 주소를 가졌는가(켜진 어댑터가 아니면 null).</summary>
-        static bool? HasGuestAddress(int ifIndex)
-        {
-            foreach (var ni in SafeInterfaces())
-            {
-                if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                IPInterfaceProperties props;
-                int idx;
-                try { props = ni.GetIPProperties(); idx = props.GetIPv4Properties().Index; }
-                catch (Exception) { continue; }
-                if (idx != ifIndex) continue;
-                foreach (var ua in props.UnicastAddresses)
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork && IsHotspotGuest(ua.Address)) return true;
-                return false;
-            }
             return null;
         }
 

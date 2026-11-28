@@ -287,7 +287,8 @@ namespace WebTether
         public int FastCheckMs = 100;
         /// <summary>
         /// 경로 고리 감지가 줄을 잡았을 때 폰으로 가는 길을 그 자리에서 본다(출력 스레드에서 동기) — null 이면 길은 그대로 Wi-Fi 라 고리가 아니다
-        /// (인터페이스에 묶인 연결 — Windows 의 인터페이스별 점검이 TUN 의 DNS·시스템 프록시로 낸다, 11-28 사용자 기기). 시험이 바꾼다.
+        /// (인터페이스에 묶인 연결 — 11-28 사용자 기기에서 TUN 의 DNS 를 물은 바로 뒤 시스템 프록시로 붙었다. Windows 의 인터페이스별
+        /// 점검(NCSI 류)으로 본다 — 추정). 까닭을 돌려주거나 던지면 고리로 본다. 시험이 바꾼다.
         /// </summary>
         public Func<string, string, string> PhoneRouteBroken = NetState.PhoneRouteBroken;
         /// <summary>'고리 아님 — 무시' 줄을 이 동안 한 번만(분).</summary>
@@ -707,7 +708,8 @@ namespace WebTether
 
                 var args = CommandLine.Tun2proxyArgs(s);
                 log.Write("시작", "tun2proxy " + CommandLine.Join(args));
-                // 경로 고리(LinkWatch.cs 머리말) — 프록시(폰) 주소로 가는 세션이 TUN 에 들어오면 곧바로 끝낸다. 출력은 일꾼 스레드에서 온다.
+                // 경로 고리(LinkWatch.cs 머리말) — 프록시(폰) 주소로 가는 세션이 TUN 에 들어왔고 폰으로 가는 길이 Wi-Fi 를 떠났으면 곧바로
+                // 끝낸다. 출력은 일꾼 스레드에서 온다. 끊기로 한 뒤(loopSeen)에는 그 자식의 줄에서 길을 다시 보지 않는다.
                 var proxyHost = s.ProxyHost;
                 var tunName = s.TunName;
                 IChild launched = null;
@@ -1195,12 +1197,6 @@ namespace WebTether
 
         public void SkipVersion(string v) { upd.Skip(v); }
 
-        /// <summary>
-        /// 경로 고리 — tun2proxy 가 프록시(폰) 주소로 가는 세션을 TUN 에서 받았다(LoopGuard). 폰으로 가는 길이 TUN 으로 바뀌었다는 뜻이라 곧바로
-        /// 강제로 끝낸다. 이미 끊는 중(핫스팟 사라짐 등)이면 Ctrl+C 를 기다리지 않고 끝내기만 하고 상태는 그 끊기가 정한다.
-        /// 분류는 '띄운 뒤의 실패'(Fail retryable, beforeStart 아님, 횟수를 0 으로 돌리지 않는다) — 핫스팟이 그대로인데 길만 틀린 고장이면
-        /// 핫스팟 사라짐(횟수를 0 으로)처럼 다루면 끝없이 띄우고 끊는다. Wi-Fi 가 정말 사라졌으면 대기가 횟수를 쓰지 않고 핫스팟을 기다린다.
-        /// </summary>
         /// <summary>폰으로 가는 길은 그대로인데 TUN 으로 폰 주소에 간 세션 — 끊지 않고 BoundLogQuietMinutes 에 한 줄만 적는다(출력 스레드).</summary>
         void NoteBoundConnection(string dst)
         {
@@ -1211,6 +1207,14 @@ namespace WebTether
             log.Write("경로", "인터페이스에 묶인 연결(고리 아님) — 무시: " + dst + " 가 TUN 으로 들어왔지만 폰으로 가는 길은 그대로 Wi-Fi");
         }
 
+        /// <summary>
+        /// 경로 고리 — tun2proxy 가 프록시(폰) 주소로 가는 세션을 TUN 에서 받았고(LoopGuard) 폰으로 가는 길이 Wi-Fi 가 아니다(why —
+        /// PhoneRouteBroken 의 까닭: 길 없음·TUN·192.168.49.x 주소 없는 어댑터·확인하지 못함). 곧바로 강제로 끝낸다.
+        /// 이미 끊는 중(핫스팟 사라짐 등)이면 Ctrl+C 를 기다리지 않고 끝내기만 하고 상태는 그 끊기가 정한다.
+        /// 분류는 '띄운 뒤의 실패'(Fail retryable, beforeStart 아님, 횟수를 0 으로 돌리지 않는다) — 핫스팟이 그대로인데 길만 틀린 고장이면
+        /// 핫스팟 사라짐(횟수를 0 으로)처럼 다루면 끝없이 띄우고 끊는다. Wi-Fi 가 정말 사라졌으면 대기가 횟수를 쓰지 않고 핫스팟을 기다린다.
+        /// 상태·알림의 글은 '폰으로 가는 길이 끊겼다' 만 말하고(RouteLoopWhy) 어떻게 끊겼는지(why)는 로그에 적는다.
+        /// </summary>
         async void RouteLoop(IChild c, string dst, string why)
         {
             if (c == null) c = child;
@@ -1230,7 +1234,8 @@ namespace WebTether
             Fail(RouteLoopWhy, true);
         }
 
-        public const string RouteLoopWhy = "폰으로 가는 길이 TUN 으로 바뀌었습니다(Wi-Fi 가 끊겼을 수 있습니다)";
+        /// <summary>경로 고리로 멈춘 상태의 글 — 길의 까닭(길 없음·TUN·주소 없는 어댑터·확인하지 못함)을 가리지 않고 맞는 말로.</summary>
+        public const string RouteLoopWhy = "폰으로 가는 길이 끊겼습니다(Wi-Fi 가 끊겼을 수 있습니다)";
 
         /// <summary>
         /// Wi-Fi 끊김 알림(Native Wifi — 서비스가 UI 스레드로 넘긴다). 연결 중이고 그 알림이 연결한 핫스팟 어댑터의 것이면(모르면 어느 것이든)

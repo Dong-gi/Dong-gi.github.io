@@ -826,6 +826,8 @@ namespace WebTether.Tests
             public List<int> Others = new List<int>();
             public List<string> Notices = new List<string>();
             public List<string> Log = new List<string>();
+            /// <summary>Controller 가 처음에 쥔 길 보기(실제 판의 것) — MakeAt 이 시험용으로 바꿔 끼우기 전의 것.</summary>
+            public Func<string, string, string> DefaultRouteCheck;
         }
 
         static Rig Make(string name, Settings s)
@@ -865,6 +867,10 @@ namespace WebTether.Tests
             r.C.Tun2proxyLister = () => new List<int>(r.Others);
             r.C.RouteReader = () => new List<RouteRow>(r.Table);
             r.C.TunPresent = n => r.TunUp;
+            // 경로 고리의 길 보기는 이 PC 의 실제 경로 표·어댑터 목록을 읽는다 — 시험이 이 PC 의 망 상태(테더링 중인가)에 기대지 않게
+            // '끊김' 으로 못 박는다. 고리 줄을 넣는 시험은 저마다 바꿔 끼우고, 실제 것은 읽기만 하는 시험이 따로 부른다.
+            r.DefaultRouteCheck = r.C.PhoneRouteBroken;
+            r.C.PhoneRouteBroken = (h, t) => "시험의 기본값 — 길을 보지 않음";
             r.C.WifiWaitSeconds = 1;
             r.C.Notice += (t, x, w) => { lock (r.Notices) r.Notices.Add(t + ": " + x); };
             return r;

@@ -352,7 +352,12 @@ def update(deploy: str | None) -> None:
     me.write_text(text, encoding="utf-8", newline="\n")
     print(f"build.py 를 {ver} 로 고쳤습니다 — 다시 짓습니다(도우미 시험도 다시 돌리십시오)")
     args = [sys.executable, "-I", str(me), "--no-api"] + (["--deploy", deploy] if deploy else [])
-    sys.exit(subprocess.run(args).returncode)
+    rc = subprocess.run(args).returncode
+    # 다 지은 뒤 맨 끝에 — 경로 고리 시험의 줄은 확인한 판의 것을 박아 둔 것이라, 새 판이 로그 줄의 꼴을 바꿔도 그 시험들은 통과하고
+    # 감지만 조용히 꺼진다. 그래서 시험이 LoopGuard.VerifiedWith 를 내장 판과 견줘 멈춘다 — 줄 꼴을 본 뒤에 그 상수를 올린다.
+    print(f"확인할 것: 경로 고리 감지(src/LinkWatch.cs 의 LoopGuard)가 받는 'Beginning' 줄 꼴이 새 판({ver})의 로그에서도 그대로인지 보고 "
+          "LoopGuard.VerifiedWith 를 올리십시오 — 올리기 전에는 도우미 시험이 그 자리에서 멈춥니다")
+    sys.exit(rc)
 
 
 def main() -> None:

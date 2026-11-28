@@ -110,6 +110,8 @@ namespace WebTether.Tests
             T("경로 고리(11-28·12차): 0.8.7 의 줄 꼴 그대로만(env_logger 머리 + 'Beginning #', 점 넷 십진 IPv4·대괄호 IPv6) 프록시(폰) 주소로 가는 세션 — TCP·UDP·어느 포트든, 그 밖은 아님", () =>
             {
                 const string P = "192.168.49.1";
+                A.Eq(LoopGuard.VerifiedWith, Embedded.Tun2proxyVersion, "tun2proxy 판을 올렸으면 — 새 판의 로그 줄 꼴('[때 INFO  tun2proxy] Beginning #n TCP|UDP 출발 -> 목적지')이 그대로인지 "
+                    + "본 뒤 LoopGuard.VerifiedWith 를 함께 올린다(아래의 줄은 확인한 판의 것을 박아 둔 것이라 꼴이 달라져도 통과한다)");
                 A.Eq("TCP 192.168.49.1:1080", LoopGuard.Match(LoopLine, P), "0.8.7 의 실제 줄");
                 A.Eq("UDP 192.168.49.1:40123", LoopGuard.Match("[2026-11-28T03:15:16Z INFO  tun2proxy] Beginning #7 UDP 10.0.0.33:50000 -> 192.168.49.1:40123", P), "UDP 묶음의 포트");
                 A.Eq("TCP 192.168.49.1:8282", LoopGuard.Match("[2026-11-28T03:15:16Z INFO  tun2proxy] Beginning #8 TCP 10.0.0.33:50001 -> 192.168.49.1:8282", P), "다른 포트(시스템 프록시)");
@@ -188,7 +190,7 @@ namespace WebTether.Tests
                 finally { SynchronizationContext.SetSynchronizationContext(before); }
             });
 
-            T("경로 고리(11-28): 프록시 주소로 가는 세션이 보이면 곧바로 강제로 끝내고 띄운 뒤의 실패로(횟수를 씀 — 상한에서 멎음), 로그는 자식마다 한 줄, 끊는 중이면 Ctrl+C 를 앞당김", () =>
+            T("경로 고리(11-28): 프록시 주소로 가는 세션이 보이고 폰으로 가는 길이 끊겼으면 곧바로 강제로 끝내고 띄운 뒤의 실패로(횟수를 씀 — 상한에서 멎음), 로그는 자식마다 한 줄, 끊는 중이면 Ctrl+C 를 앞당김", () =>
             {
                 var f = new ChattyFactory(false);
                 var r = Make("loop", new Settings { ReconnectInterval = 3, ReconnectMax = 1, Verbosity = "warn" }, null, f);
@@ -260,6 +262,20 @@ namespace WebTether.Tests
                 A.WaitUntil(() => child.HasExited, 3000, "길이 TUN 이면 곧바로 끊음");
                 A.WaitUntil(() => count("경로 고리를 막으려고") == 1, 3000, "고리로 적음");
                 lock (r.Log) A.True(r.Log.Any(l => l.Contains("경로 고리를 막으려고") && l.Contains("폰으로 가는 길이 TUN(49)")), "까닭을 함께 적음");
+                // 끊기로 한 뒤에는 그 자식의 줄에서 길을 다시 보지 않는다(고리의 줄은 쏟아진다)
+                int checksAtCut = checks;
+                for (int i = 0; i < 3; i++) f.Say(H + "Beginning #" + (91 + i) + " TCP 10.0.0.33:" + (60001 + i) + " -> 192.168.49.1:1080");
+                A.Eq(checksAtCut, checks, "끊은 뒤에는 길을 다시 보지 않음");
+                A.Eq(1, count("경로 고리를 막으려고"), "고리 줄도 자식마다 한 번");
+                // 조용한 동안(BoundLogQuietMinutes)이 지나면 무시 줄을 다시 적는다 — 시험은 그 동안을 0분으로
+                var q = new ChattyFactory(false);
+                var y = Make("loop-bound-relog", null, null, q);
+                y.C.PhoneRouteBroken = (h, t) => null;
+                y.C.BoundLogQuietMinutes = 0;
+                Run(y.C.ConnectAsync());
+                for (int i = 0; i < 3; i++) q.Say(H + "Beginning #" + (1 + i) + " TCP 10.0.0.33:" + (61000 + i) + " -> 192.168.49.1:8282");
+                A.WaitUntil(() => { lock (y.Log) return y.Log.Count(l => l.Contains("인터페이스에 묶인 연결(고리 아님) — 무시")) == 3; }, 2000, "조용한 동안이 지나면 다시 적음");
+                A.True(y.C.ChildRunning, "그래도 끊지 않음");
                 // 길을 확인하지 못하면(던짐) 고리로 본다 — 예전처럼 끊는 쪽
                 var g = new ChattyFactory(false);
                 var x = Make("loop-check-throws", null, null, g);
@@ -268,14 +284,98 @@ namespace WebTether.Tests
                 var xc = (DryRunChild)g.Last;
                 g.Say(H + "Beginning #1 TCP 10.0.0.33:1 -> 192.168.49.1:1080");
                 A.WaitUntil(() => xc.HasExited, 3000, "확인하지 못하면 끊음");
-                // 판정 — 길 없음·TUN·켜지지 않은 어댑터·192.168.49.x 주소 없음이면 까닭, Wi-Fi(주소 있음)면 null
-                A.True(NetState.RouteVerdict(-1, 49, null) != null, "길 없음");
+                // 판정 — 길 없음·TUN·그 번호의 켜진 어댑터를 찾지 못함·192.168.49.x 주소 없음이면 까닭, Wi-Fi(주소 있음)면 null
+                A.Eq("폰으로 가는 길이 없음", NetState.RouteVerdict(-1, 49, null), "길 없음");
+                A.Eq("폰으로 가는 길이 없음", NetState.RouteVerdict(-1, -1, true), "길이 없으면 나머지가 무엇이든");
                 A.True(NetState.RouteVerdict(49, 49, null).Contains("TUN(49)"), "TUN");
-                A.True(NetState.RouteVerdict(9, 49, null) != null, "켜지지 않은 어댑터");
+                A.True(NetState.RouteVerdict(9, 49, null) != null, "그 번호의 켜진 어댑터를 찾지 못함");
                 A.True(NetState.RouteVerdict(9, 49, false) != null, "주소 없는 어댑터");
                 A.Eq((string)null, NetState.RouteVerdict(9, 49, true), "Wi-Fi(192.168.49.x 주소) — 그대로");
                 A.Eq((string)null, NetState.RouteVerdict(9, -1, true), "TUN 번호를 몰라도 Wi-Fi 면 그대로");
                 A.True(NetState.RouteVerdict(9, 9, true) != null, "주소가 있어도 그 번호가 TUN 이면 TUN");
+            });
+
+            T("경로 고리의 길 보기(11-28 — 이 PC 의 경로 표·어댑터 목록을 읽기만): 실제 판은 NetState.PhoneRouteBroken 을 쥔다 · 프록시 주소가 IPv4 글자가 아니면 그 까닭 · 루프백으로 가는 길은 그 번호와 '주소 없음'(그 이름을 TUN 으로 주면 TUN) · 갈 길이 없는 주소는 길 없음과 코드 · 테더링 중이면 그대로 · 어댑터 목록 한 번으로 TUN 번호와 손님 주소를 함께", () =>
+            {
+                var r = Make("route-default", null);
+                A.True(r.DefaultRouteCheck != null && r.DefaultRouteCheck.Method.DeclaringType == typeof(NetState)
+                    && r.DefaultRouteCheck.Method.Name == "PhoneRouteBroken", "Controller 의 기본값은 실제 길 보기");
+                A.True(r.C.PhoneRouteBroken != r.DefaultRouteCheck, "시험의 Controller 는 길 보기를 못 박아 둔다(이 PC 의 망 상태에 기대지 않게)");
+                A.Eq("프록시 주소가 IPv4 가 아님", NetState.PhoneRouteBroken("phone.example", "USBTether"), "이름");
+                A.Eq("프록시 주소가 IPv4 가 아님", NetState.PhoneRouteBroken(null, "USBTether"), "없음");
+                A.Eq("프록시 주소가 IPv4 가 아님", NetState.PhoneRouteBroken("3232248065", "USBTether"), "하나의 수");
+                A.Eq("프록시 주소가 IPv4 가 아님", NetState.PhoneRouteBroken("fe80::1", "USBTether"), "IPv6");
+                // 실제 GetBestInterface 와 어댑터 목록을 지난다 — 루프백은 어느 PC 에나 있고 켜져 있으며 192.168.49.x 주소가 없다.
+                // 견줄 것(번호·이름)은 시험이 따로 읽는다.
+                int lo = System.Net.NetworkInformation.NetworkInterface.LoopbackInterfaceIndex;
+                string loName = null;
+                foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    try { if (ni.GetIPProperties().GetIPv4Properties().Index == lo) { loName = ni.Name; break; } }
+                    catch (System.Net.NetworkInformation.NetworkInformationException) { }
+                }
+                A.True(loName != null, "루프백 어댑터(" + lo + ")의 이름");
+                A.Eq("폰으로 가는 길의 어댑터(" + lo + ")에 192.168.49.x 주소가 없음", NetState.PhoneRouteBroken("127.0.0.1", "이 이름의 어댑터는 없음"),
+                    "127.0.0.1 로 가는 길은 루프백 — 그 번호의 켜진 어댑터를 실제 목록에서 찾고 손님 주소가 없음을 읽는다");
+                A.Eq("폰으로 가는 길이 TUN(" + lo + ")", NetState.PhoneRouteBroken("127.0.0.1", loName.ToUpperInvariant()),
+                    "그 어댑터의 이름(대소문자를 바꿔)을 TUN 이름으로 주면 TUN — 이름과 번호를 실제 목록에서 읽는다");
+                var none = NetState.PhoneRouteBroken("240.0.0.1", "이 이름의 어댑터는 없음");
+                A.True(none != null && none.StartsWith("폰으로 가는 길이 없음(GetBestInterface ", StringComparison.Ordinal), "갈 길이 없는 주소(예약 대역)는 길 없음과 그 코드: " + none);
+                TestMain.Say("      이 PC 에서 240.0.0.1 의 길 판정(읽기만): " + none);
+                // 테더링 중인 PC 에서만 — 폰으로 가는 길의 어댑터가 켜져 있고 192.168.49.x 주소를 가졌으면 실제 길 보기는 null(손님 주소를
+                // 실제 목록에서 읽는가). 그 재료도 시험이 따로 읽고, 그사이 Wi-Fi 가 끊겨 길이 바뀌었으면 건너뛴다.
+                Func<int> guestBest = () =>
+                {
+                    int b = NetState.BestInterfaceToPhone();
+                    if (b < 0) return -1;
+                    foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                        try
+                        {
+                            var p = ni.GetIPProperties();
+                            if (p.GetIPv4Properties().Index != b) continue;
+                            foreach (var ua in p.UnicastAddresses)
+                                if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && NetState.IsHotspotGuest(ua.Address)) return b;
+                        }
+                        catch (System.Net.NetworkInformation.NetworkInformationException) { }
+                    }
+                    return -1;
+                };
+                int tethered = guestBest();
+                if (tethered < 0) TestMain.Say("      이 PC 는 지금 테더링 중이 아니라 '길이 그대로 Wi-Fi' 의 실제 호출은 건너뜀");
+                else
+                {
+                    var live = NetState.PhoneRouteBroken("192.168.49.1", new Settings().TunName);
+                    if (live != null && guestBest() != tethered) TestMain.Say("      그사이 폰으로 가는 길이 바뀌어 건너뜀: " + live);
+                    else A.Eq((string)null, live, "폰으로 가는 길이 켜진 192.168.49.x 어댑터(" + tethered + ")면 그대로");
+                }
+                // 목록 한 번으로 — TUN 은 이름(대소문자 무시)으로, 손님 주소는 best 번호의 켜진 어댑터에서
+                var facts = new List<NetState.AdapterFact>
+                {
+                    new NetState.AdapterFact { Name = "못 읽은 어댑터", Up = true, Index = -1, Guest = true },
+                    new NetState.AdapterFact { Name = "Wi-Fi", Up = true, Index = 9, Guest = true },
+                    new NetState.AdapterFact { Name = "USBTether", Up = true, Index = 35, Guest = false },
+                    new NetState.AdapterFact { Name = "이더넷", Up = false, Index = 4, Guest = true },
+                    new NetState.AdapterFact { Name = "이더넷 2", Up = true, Index = 5, Guest = false },
+                };
+                int tun;
+                bool? guest;
+                NetState.Survey(facts, "usbtether", 9, out tun, out guest);
+                A.True(tun == 35 && guest == true, "Wi-Fi 로 가는 길 — TUN 35, 손님 주소 있음: " + tun + " " + guest);
+                A.Eq((string)null, NetState.RouteVerdict(9, tun, guest), "그대로");
+                NetState.Survey(facts, "USBTether", 35, out tun, out guest);
+                A.True(NetState.RouteVerdict(35, tun, guest).Contains("TUN(35)"), "TUN 으로 가는 길");
+                NetState.Survey(facts, "USBTether", 4, out tun, out guest);
+                A.True(guest == null && NetState.RouteVerdict(4, tun, guest) != null, "꺼진 어댑터는 주소가 있어도 아님");
+                NetState.Survey(facts, "USBTether", 5, out tun, out guest);
+                A.True(guest == false && NetState.RouteVerdict(5, tun, guest) != null, "켜졌어도 192.168.49.x 주소가 없으면 아님");
+                NetState.Survey(facts, "USBTether", 77, out tun, out guest);
+                A.True(guest == null && NetState.RouteVerdict(77, tun, guest) != null, "목록에 없는 번호");
+                NetState.Survey(facts, "없는 TUN", 9, out tun, out guest);
+                A.True(tun == -1 && guest == true && NetState.RouteVerdict(9, tun, guest) == null, "TUN 을 못 찾아도 Wi-Fi 면 그대로");
+                NetState.Survey(facts, "못 읽은 어댑터", -1, out tun, out guest);
+                A.True(tun == -1 && guest == null, "번호를 모르는 어댑터는 보지 않음");
             });
 
             T("앞서 내리기(11-28): 연결 중의 주소 바뀜·Wi-Fi 끊김 알림이면 Tick 없이 곧바로 핫스팟을 보고 사라졌으면 내린다 — 핫스팟이 그대로면(TUN 자신의 알림) 그대로, 다른 어댑터의 Wi-Fi 알림은 보지 않음", () =>
