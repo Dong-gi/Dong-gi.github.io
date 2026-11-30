@@ -17,9 +17,11 @@ class SettingsStore(context: Context) {
 
     fun load(): ProxySettings {
         val d = ProxySettings.DEFAULT
+        // 옛 기본값(localhost·127.0.0.0/8·169.254.0.0/16)이 저장돼 있어도 읽을 때 뺀다 — 이 기기 안의 주소는 예외가 되지 않고
+        // (Bypass.rules 도 넘기지 않는다), 설정 화면에 듣지 않는 규칙이 보이지 않게.
         val bypass = Bypass(
-            hosts = prefs.getString(K_BYPASS_HOSTS, null)?.let(::lines) ?: d.bypass.hosts,
-            cidrs = prefs.getString(K_BYPASS_CIDRS, null)?.let(::lines) ?: d.bypass.cidrs,
+            hosts = prefs.getString(K_BYPASS_HOSTS, null)?.let(::lines)?.filterNot(Bypass::isLocalRule) ?: d.bypass.hosts,
+            cidrs = prefs.getString(K_BYPASS_CIDRS, null)?.let(::lines)?.filterNot(Bypass::isLocalRule) ?: d.bypass.cidrs,
             privateNetworks = prefs.getBoolean(K_BYPASS_PRIVATE, d.bypass.privateNetworks),
             simpleHostnames = prefs.getBoolean(K_BYPASS_SIMPLE, d.bypass.simpleHostnames),
         )

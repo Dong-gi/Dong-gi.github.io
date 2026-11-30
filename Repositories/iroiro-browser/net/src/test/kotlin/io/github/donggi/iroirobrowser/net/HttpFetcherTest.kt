@@ -202,7 +202,7 @@ class HttpFetcherTest {
         val origin = keep(FakeOrigin())
         // 원격 프록시 대신 평문의 가짜 원격: 계정이 맞으면 절대 주소 요청을 그 주소로 넘긴다.
         val upstream = keep(ForwardingUpstream())
-        val relay = keep(LocalRelay(UpstreamProxy(false, "127.0.0.1", upstream.port, "up-user", "up-pass"), null, null)).start()
+        val relay = keep(LocalRelay(UpstreamProxy(false, "127.0.0.1", upstream.port, "up-user", "up-pass"), null, null, allowLoopbackTargets = true)).start()
         Authenticator.setDefault(RelayAuthenticator { relay })
         val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", relay.port))
         HttpFetcher({ proxy }).get("http://127.0.0.1:${origin.port}/final").use { r ->

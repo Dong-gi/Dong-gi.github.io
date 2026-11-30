@@ -158,6 +158,7 @@ class ErrorCover(private val activity: Activity, private val actions: Actions) {
 
     private fun bodyOf(verdict: PageErrors.Verdict, hostName: String): String = when (verdict.reason) {
         Reason.NOT_CONFIGURED -> activity.getString(R.string.cover_not_configured)
+        Reason.LOCAL_ADDRESS -> activity.getString(R.string.relay_page_loopback)
         Reason.PROXY_UNREACHABLE -> activity.getString(R.string.cover_proxy_unreachable)
         Reason.PROXY_AUTH -> activity.getString(R.string.cover_proxy_auth)
         Reason.PROXY_REFUSED -> verdict.port?.let { activity.getString(R.string.cover_proxy_refused_port, it) }

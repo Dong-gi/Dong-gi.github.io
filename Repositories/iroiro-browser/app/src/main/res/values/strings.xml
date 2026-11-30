@@ -232,6 +232,7 @@
     <string name="relay_page_auth">프록시가 계정을 거절해 열지 않았습니다. 설정에서 사용자와 비밀번호를 확인하세요.</string>
     <string name="relay_page_refused">프록시가 이 주소로 가는 연결을 받지 않았습니다. 포트나 목적지가 막혔을 수 있습니다.</string>
     <string name="relay_page_timeout">프록시가 시간 안에 답하지 않았습니다. 잠시 뒤 새로 고쳐 보세요.</string>
+    <string name="relay_page_loopback">이 브라우저는 이 기기 안의 주소(127.x·localhost)를 열지 않습니다.</string>
     <string name="relay_page_other">이 브라우저 안의 중계가 이 요청을 처리하지 못했습니다.</string>
 
     <!-- 페이지 — 열지 못함 덮개(탭 위에 덮는다. 까닭은 PageErrors 가 고른다) -->

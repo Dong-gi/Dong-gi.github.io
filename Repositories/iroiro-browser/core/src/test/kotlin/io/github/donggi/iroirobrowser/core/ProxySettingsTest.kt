@@ -48,10 +48,13 @@ class ProxySettingsTest {
     fun 기본_예외는_정해_둔_목록이다() {
         val rules = Bypass.DEFAULT.rules()
         assertEquals(
-            listOf("localhost", "*.local", "*.internal", "127.0.0.0/8", "169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"),
+            listOf("*.local", "*.internal", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"),
             rules,
         )
         assertTrue(Bypass.DEFAULT.simpleHostnames)
+        // 이 기기 안의 주소와 링크 로컬은 넘기지 않는다 — 옛 기본값(localhost·127.0.0.0/8·169.254.0.0/16)이 저장된 설정에서도.
+        val old = Bypass(listOf("localhost", "nas.lan", "a.localhost"), listOf("127.0.0.0/8", "10.0.0.0/8", "169.254.0.0/16", "::1/128", "fe80::/10"), false, false)
+        assertEquals(listOf("nas.lan", "10.0.0.0/8"), old.rules())
     }
 
     @Test
@@ -104,11 +107,39 @@ class ProxySettingsTest {
         assertEquals("10.0.0.0/8", Bypass.normalizeCidr("10.0.0.0/8"))
         assertEquals("192.168.0.1/32", Bypass.normalizeCidr("192.168.0.1"))
         assertEquals("fc00::/7", Bypass.normalizeCidr("[FC00::]/7"))
-        assertEquals("fe80::1/128", Bypass.normalizeCidr("fe80::1"))
+        assertEquals("fd00::1/128", Bypass.normalizeCidr("fd00::1"))
         assertFailsWith<Bypass.Invalid> { Bypass.normalizeCidr("0.0.0.0/0") }
         assertFailsWith<Bypass.Invalid> { Bypass.normalizeCidr("10.0.0.0/33") }
         assertFailsWith<Bypass.Invalid> { Bypass.normalizeCidr("example.com/8") }
         assertFailsWith<Bypass.Invalid> { Bypass.normalizeCidr("::/0") }
+    }
+
+    @Test
+    fun 이_기기_안의_주소는_예외로_받지_않는다() {
+        // 넣어도 듣지 않는 규칙이다(WebView 의 길은 암묵 예외를 빼고, 앱의 HTTP 도 바로 보내지 않는다) — 설정이 받지 않고 까닭을 말한다.
+        for (raw in listOf("localhost", "LOCALHOST", "a.localhost", "*.localhost", "127.0.0.1")) {
+            val e = assertFailsWith<Bypass.Invalid>(raw) { Bypass.normalizeHost(raw) }
+            assertTrue("이 기기 안의 주소" in e.message.orEmpty(), raw)
+        }
+        for (raw in listOf("127.0.0.0/8", "127.0.0.1", "::1", "[::1]/128", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.0/104")) {
+            val e = assertFailsWith<Bypass.Invalid>(raw) { Bypass.normalizeCidr(raw) }
+            assertTrue("이 기기 안의 주소" in e.message.orEmpty(), raw)
+        }
+        // 링크 로컬도 받지 않는다(바로 열지 않는다) — 글은 따로.
+        for (raw in listOf("169.254.0.0/16", "169.254.1.1", "fe80::/10", "fe80::1", "febf::1")) {
+            val e = assertFailsWith<Bypass.Invalid>(raw) { Bypass.normalizeCidr(raw) }
+            assertTrue("링크 로컬" in e.message.orEmpty(), raw)
+        }
+        assertTrue(Bypass.isLocalRule("169.254.0.0/16") && Bypass.isLocalRule("*.localhost") && Bypass.isLocalRule("[::1]/128"))
+        // 이름만 닮은 것은 그대로 받는다.
+        assertEquals("localhost.example.com", Bypass.normalizeHost("localhost.example.com"))
+        assertEquals("mylocalhost", Bypass.normalizeHost("mylocalhost"))
+        assertEquals("127.example.com", Bypass.normalizeHost("127.example.com"))
+        assertEquals("169.254.example.org", Bypass.normalizeHost("169.254.example.org"))
+        assertEquals("*.127.0.0.1.nip.io", Bypass.normalizeHost("*.127.0.0.1.nip.io"))
+        assertFalse(Bypass.isLocalRule("127.example.com") || Bypass.isLocalRule("fd00::/8") || Bypass.isLocalRule("10.0.0.0/8"))
+        assertEquals("fec0::/10", Bypass.normalizeCidr("fec0::/10"))
+        assertEquals("12.7.0.0/16", Bypass.normalizeCidr("12.7.0.0/16"))
     }
 
     @Test

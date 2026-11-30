@@ -239,12 +239,17 @@ class NetworkPath(context: Context, private val store: SettingsStore) {
     }
 
     private fun buildConfig(r: LocalRelay, s: ProxySettings, withBypass: Boolean): ProxyConfig {
+        // 크로미움의 암묵 예외(localhost·127.0.0.0/8·::1·링크 로컬)를 뺀다 — 이 기기 안의 주소도 중계로 가고 중계가 거절한다
+        // (LocalRelay 의 loopback-blocked). 같은 기기의 다른 앱이 127.0.0.1 의 다른 포트에서 중계의 realm 으로 401 을 내면 탭의 인증 콜백이
+        // 세션 계정을 주던 길을 닫는다(11-30 사용자 결정 — 이 브라우저로 폰 안의 서버를 열 일이 없다).
         val builder = ProxyConfig.Builder().addProxyRule("http://127.0.0.1:${r.port}")
         if (withBypass) {
             s.bypass.rules().forEach { builder.addBypassRule(it) }
             if (s.bypass.simpleHostnames) builder.bypassSimpleHostnames()
         }
-        return builder.build()
+        // **맨 끝에 둔다** — 크로미움은 뒤의 규칙이 앞의 것을 이긴다(규칙을 거꾸로 훑어 처음 맞는 것을 쓴다 — 133 의 `SchemeHostPortMatcher::Evaluate`). 앞에 두면 `<local>`(점 없는
+        // 이름)이 `localhost` 를 바로 보낸다 — 에뮬레이터(WebView 133)에서 127.0.0.1 은 중계로 오는데 localhost 만 바로 갔다.
+        return builder.removeImplicitRules().build()
     }
 
     /**
@@ -448,6 +453,7 @@ class NetworkPath(context: Context, private val store: SettingsStore) {
                 reason == "not-configured" -> R.string.relay_page_not_configured
                 reason == "upstream-unreachable" || reason == "upstream-closed" -> R.string.relay_page_unreachable
                 reason == "upstream-timeout" -> R.string.relay_page_timeout
+                reason == "loopback-blocked" -> R.string.relay_page_loopback
                 reason == "upstream-auth" -> R.string.relay_page_auth
                 reason.startsWith("upstream-status-") -> R.string.relay_page_refused
                 else -> R.string.relay_page_other

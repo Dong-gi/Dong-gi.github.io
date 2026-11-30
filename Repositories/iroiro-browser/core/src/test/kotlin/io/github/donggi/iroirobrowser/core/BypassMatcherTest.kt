@@ -44,11 +44,11 @@ class BypassMatcherTest {
     fun 기본_예외() {
         direct(
             defaults,
-            "http://localhost/", "http://LOCALHOST:8080/x", "http://nas.local/", "https://a.b.nas.local/file.bin", "http://NAS.Local/",
+            "http://nas.local/", "https://a.b.nas.local/file.bin", "http://NAS.Local/",
             "http://router.internal/", "http://10.0.0.1/", "http://10.255.255.255/", "http://172.16.0.0/", "http://172.31.255.255/",
-            "http://192.168.0.1/", "https://192.168.255.255:8443/", "http://127.0.0.1/", "http://127.255.255.254/", "http://169.254.1.1/",
-            "http://[fc00::1]/", "http://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/", "http://[::1]/", "http://[fe80::1]/", "http://[FE80::1]/",
-            "http://[febf::1]/", "http://nas/", "http://my-router/", "http://my_nas:8000/",
+            "http://192.168.0.1/", "https://192.168.255.255:8443/",
+            "http://[fc00::1]/", "http://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/",
+            "http://nas/", "http://my-router/", "http://my_nas:8000/",
         )
         proxied(
             defaults,
@@ -111,20 +111,41 @@ class BypassMatcherTest {
     }
 
     @Test
+    fun 옛_기본값이_저장된_설정에서도_이_기기_안의_주소는_바로_가지_않는다() {
+        val old = matcher(hosts = listOf("localhost", "*.local"), cidrs = listOf("127.0.0.0/8", "169.254.0.0/16"), simpleHostnames = true)
+        for (m in listOf(defaults, old)) {
+            proxied(
+                m, "http://localhost/", "http://LOCALHOST:8080/x", "http://foo.localhost/", "http://127.0.0.1/", "http://127.255.255.254/",
+                "http://169.254.1.1/", "http://[::1]/", "http://[fe80::1]/", "http://[febf::1]/",
+            )
+        }
+        direct(old, "http://nas.local/", "http://nas/")
+        // 넓은 대역이 덮어도 — WebView 의 길은 `<-loopback>` 이 맨 끝이라 그런 주소를 늘 프록시로 보낸다. IPv4 를 실은 IPv6 꼴도.
+        val wide = matcher(cidrs = listOf("64.0.0.0/2", "128.0.0.0/1", "::/1", "fe00::/7", "::ffff:0:0/96"), simpleHostnames = true)
+        proxied(
+            wide, "http://127.0.0.1/", "http://127.200.1.1:8080/", "http://169.254.1.1/", "http://[::1]/", "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]:8080/", "http://[::ffff:169.254.1.1]/", "http://localhost/",
+        )
+        direct(wide, "http://100.1.1.1/", "http://[::2]/", "http://[::ffff:10.0.0.1]/", "http://200.1.1.1/")
+    }
+
+    @Test
     fun 점_없는_이름() {
         val simple = matcher(simpleHostnames = true)
-        direct(simple, "http://nas/", "http://NAS:8080/x", "http://localhost/")
+        direct(simple, "http://nas/", "http://NAS:8080/x")
+        proxied(simple, "http://localhost/")
         // IP 는 점이 없어도 이름이 아니다. 숫자 하나·16진은 크로미움이 IPv4(127.0.0.1)로 읽는다 — 이름으로 다루지 않는다.
         proxied(simple, "http://nas.lan/", "http://[::2]/", "http://2130706433/", "http://0x7f000001/", "http://08/")
         val none = matcher(simpleHostnames = false)
         proxied(none, "http://nas/", "http://local/")
-        direct(none, "http://localhost/")
+        proxied(none, "http://localhost/")
     }
 
     @Test
     fun 크로미움이_늘_거는_암묵_규칙() {
         val m = matcher()
-        direct(
+        // 11-30 — 암묵 예외를 뺐다(WebView 의 길에 removeImplicitRules): 이 기기 안의 주소와 링크 로컬은 바로 가지 않는다.
+        proxied(
             m, "http://localhost/", "http://127.0.0.1/", "http://127.1.2.3/", "http://169.254.0.1/", "http://169.254.255.255/", "http://[::1]/",
             "http://[0:0:0:0:0:0:0:1]/", "http://[fe80::abcd]/", "http://[febf:ffff::1]/",
         )

@@ -20,6 +20,9 @@ object PageErrors {
     enum class Reason {
         /** 프록시를 켰지만 프록시 주소를 넣지 않았다 — 중계가 막는다. */
         NOT_CONFIGURED,
+
+        /** 이 기기 안의 주소(127.x·localhost) — 프록시를 켠 동안 이 브라우저는 열지 않는다(중계가 막는다). */
+        LOCAL_ADDRESS,
         PROXY_UNREACHABLE,
         PROXY_AUTH,
 
@@ -74,13 +77,16 @@ object PageErrors {
         val reason = when (source) {
             is Source.Renderer -> return Verdict(if (source.crashed) Reason.RENDERER_CRASHED else Reason.RENDERER_KILLED)
             Source.Certificate -> return Verdict(Reason.CERTIFICATE)
-            is Source.Relay -> relayReason(source.marker) ?: path ?: Reason.PROXY_UNREACHABLE
-            is Source.Proxy -> squidReason(source.squidError)
-            is Source.Network -> {
+            // 중계가 막은 이 기기 안의 주소 — https 는 터널 실패로만 보이므로(표가 없다) 주소로 안다. 길의 상태보다 먼저다.
+            is Source.Network -> if (proxyOn && "ERR_TUNNEL_CONNECTION_FAILED" in source.name && isLocalAddress(url)) {
+                return Verdict(Reason.LOCAL_ADDRESS)
+            } else {
                 val r = networkReason(source)
                 // 길이 망가졌으면 연결 쪽 오류의 까닭은 길이다(사이트 탓이 아니다).
                 if (path != null && r in PATH_SENSITIVE) path else r
             }
+            is Source.Relay -> relayReason(source.marker) ?: path ?: Reason.PROXY_UNREACHABLE
+            is Source.Proxy -> squidReason(source.squidError)
         }
         val port = if (reason == Reason.PROXY_REFUSED) unusualTlsPort(url) else null
         return Verdict(reason, port)
@@ -109,6 +115,7 @@ object PageErrors {
 
     private fun relayReason(marker: String): Reason? = when {
         marker == "not-configured" -> Reason.NOT_CONFIGURED
+        marker == "loopback-blocked" -> Reason.LOCAL_ADDRESS
         marker == "upstream-auth" -> Reason.PROXY_AUTH
         marker == "upstream-unreachable" || marker == "upstream-closed" -> Reason.PROXY_UNREACHABLE
         marker.startsWith("upstream-status-") -> Reason.PROXY_REFUSED
@@ -155,6 +162,16 @@ object PageErrors {
         // IPv6 리터럴(`[::1]:8443`)은 괄호 뒤의 콜론만 본다.
         val port = authority.substringAfter(']', authority).substringAfterLast(':', "").toIntOrNull() ?: return null
         return port.takeIf { it != 443 }
+    }
+
+    /** 중계가 막는 이 기기 안의 주소인가 — `LocalRelay.isLoopbackTarget` 과 같은 규칙(localhost·그 아래 이름·127.x.x.x·`[::1]`·0.0.0.0). */
+    private fun isLocalAddress(url: String): Boolean {
+        val authority = url.substringAfter("://", "").substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@')
+        val host = (if (authority.startsWith("[")) authority.substringBefore(']') + "]" else authority.substringBefore(':'))
+            .lowercase().trimEnd('.')
+        if (host == "localhost" || host.endsWith(".localhost") || host == "[::1]" || host == "0.0.0.0") return true
+        val parts = host.split('.')
+        return parts.size == 4 && parts[0] == "127" && parts.all { p -> p.length in 1..3 && p.all { it in '0'..'9' } }
     }
 
     // WebViewClient.ERROR_* (android.webkit — 바뀌지 않는 공개 상수). 시험이 플랫폼 없이 돌게 값으로 둔다.

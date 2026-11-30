@@ -27,6 +27,22 @@ class PageErrorsTest {
     }
 
     @Test
+    fun 이_기기_안의_https_주소는_터널_실패여도_그_까닭으로() {
+        val tunnel = net("net::ERR_TUNNEL_CONNECTION_FAILED", -11)
+        for (url in listOf("https://127.0.0.1:8443/", "https://localhost/a", "https://a.LOCALHOST:8443", "https://[::1]:8443/", "https://u@127.9.9.9/", "https://0.0.0.0/", "https://localhost./")) {
+            assertEquals(Reason.LOCAL_ADDRESS, reason(tunnel, url, phase = Phase.OK), url)
+            assertEquals(Reason.LOCAL_ADDRESS, reason(tunnel, url, phase = Phase.NOT_CONFIGURED), url)
+            assertNull(PageErrors.verdict(tunnel, url, true, Phase.OK).port, url)
+        }
+        // 이름만 닮은 것·프록시를 끈 때·터널이 아닌 오류는 그대로다.
+        for (url in listOf("https://127.0.0.1.example.com/", "https://localhost.example.com/", "https://notlocalhost/", "https://127.1/", "https://1127.0.0.1/")) {
+            assertEquals(Reason.PROXY_REFUSED, reason(tunnel, url, phase = Phase.OK), url)
+        }
+        assertEquals(Reason.PROXY_REFUSED, reason(tunnel, "https://127.0.0.1:8443/", proxyOn = false, phase = Phase.OFF))
+        assertEquals(Reason.CONNECTION, reason(net("net::ERR_CONNECTION_REFUSED"), "https://127.0.0.1:8443/", proxyOn = false, phase = Phase.OFF))
+    }
+
+    @Test
     fun 프록시가_막는_포트를_짚는다() {
         val tunnel = net("net::ERR_TUNNEL_CONNECTION_FAILED")
         assertEquals(PageErrors.Verdict(Reason.PROXY_REFUSED, 8443), PageErrors.verdict(tunnel, "https://example.com:8443/a?b", true, Phase.OK))
@@ -81,6 +97,8 @@ class PageErrorsTest {
     @Test
     fun 중계의_표() {
         assertEquals(Reason.NOT_CONFIGURED, reason(Source.Relay("not-configured", 502), "http://example.com/"))
+        // 이 기기 안의 주소는 길의 상태(정하지 않음·불통)보다 먼저 그 까닭으로 — 프록시를 정하지 않은 채여도 '주소를 넣으라' 고 하지 않는다.
+        assertEquals(Reason.LOCAL_ADDRESS, reason(Source.Relay("loopback-blocked", 403), "http://127.0.0.1:8080/", phase = Phase.NOT_CONFIGURED))
         assertEquals(Reason.PROXY_AUTH, reason(Source.Relay("upstream-auth", 502), "http://example.com/"))
         assertEquals(Reason.PROXY_UNREACHABLE, reason(Source.Relay("upstream-unreachable", 502), "http://example.com/"))
         assertEquals(Reason.PROXY_UNREACHABLE, reason(Source.Relay("upstream-closed", 502), "http://example.com/"))

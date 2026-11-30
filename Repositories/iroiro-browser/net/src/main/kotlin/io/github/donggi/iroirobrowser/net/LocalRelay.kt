@@ -81,6 +81,8 @@ class LocalRelay(
      * 않으면 말없이 끊지 않고 502 `upstream-timeout` 으로 답한다. 시험이 짧게 준다.
      */
     private val headTimeoutMs: Int = HEAD_TIMEOUT_MS,
+    /** 이 기기 안(루프백)의 목적지도 원격으로 넘긴다 — **시험만** 쓴다(가짜 원본이 루프백에 있다). 앱은 늘 거짓이다. */
+    private val allowLoopbackTargets: Boolean = false,
     /**
      * 중계가 스스로 만든 오류 응답(400 이상, 407 은 빼고)의 몸 — HTML 글. 받는 것은 상태 번호와 까닭([MARKER] 의 값). null 이면 몸 없이.
      * 중계의 스레드에서 불린다.
@@ -269,6 +271,12 @@ class LocalRelay(
                     listener.onWarmedUp(target.substringAfter('?', ""))
                     return
                 }
+                if (!allowLoopbackTargets && isLoopbackTarget(method, target)) {
+                    // 이 기기 안의 주소는 열지 않는다(앱이 WebView 의 암묵 예외를 빼서 여기로 온다) — 원격 프록시의 제 localhost 로도 넘기지 않는다.
+                    log("relay refused loopback $method")
+                    respond(output, 403, "loopback-blocked")
+                    return
+                }
                 val up = upstream
                 if (up == null) {
                     respond(output, 502, "not-configured")
@@ -297,6 +305,15 @@ class LocalRelay(
             forget(client)
             closeQuietly(client)
         }
+    }
+
+    /** 목적지가 이 기기 안(루프백)인가 — `localhost`·`*.localhost`·127.x.x.x·`[::1]`·`0.0.0.0`. CONNECT 는 `호스트:포트`, 그 밖은 절대 주소. */
+    private fun isLoopbackTarget(method: String, target: String): Boolean {
+        val authority = if (method == "CONNECT") target else target.substringAfter("://").substringBefore('/').substringBefore('?')
+        val bare = authority.substringAfterLast('@')
+        val host = (if (bare.startsWith("[")) bare.substringBefore(']') + "]" else bare.substringBefore(':')).lowercase().trimEnd('.')
+        return host == "localhost" || host.endsWith(".localhost") || host == "[::1]" || host == "0.0.0.0" ||
+            (host.startsWith("127.") && isIpLiteral(host))
     }
 
     private fun isWarmup(method: String, target: String): Boolean =
@@ -637,6 +654,7 @@ class LocalRelay(
         private fun reasonPhrase(status: Int): String = when (status) {
             204 -> "No Content"
             400 -> "Bad Request"
+            403 -> "Forbidden"
             431 -> "Request Header Fields Too Large"
             502 -> "Bad Gateway"
             503 -> "Service Unavailable"

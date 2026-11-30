@@ -289,6 +289,29 @@ class LocalRelayTest {
     }
 
     @Test
+    fun 이_기기_안의_목적지는_원격으로_넘기지_않는다() {
+        // 앱이 WebView 의 암묵 예외를 빼서 루프백 주소도 중계로 온다 — 원격 프록시(의 제 localhost)로 넘기지 않고 거절한다.
+        val up = keep(FakeUpstream())
+        val relay = relayTo(up.port)
+        for (line in listOf(
+            "CONNECT localhost:443", "CONNECT 127.0.0.1:8080", "CONNECT [::1]:443", "CONNECT a.localhost:443", "CONNECT 0.0.0.0:80",
+            "GET http://127.0.0.1:8080/x", "GET http://LOCALHOST/", "GET http://127.9.9.9/", "GET http://[::1]:8080/",
+            "GET http://localhost./", "GET http://u@127.0.0.1/", "GET http://localhost?x=1",
+        )) {
+            val s = connect(relay)
+            s.send(line + " HTTP/1.1\r\n" + auth(relay) + "\r\n")
+            val reply = s.head()
+            assertEquals(403, reply.status, line)
+            assertEquals("loopback-blocked", reply.header(LocalRelay.MARKER), line)
+        }
+        assertTrue(up.startLines.isEmpty(), "루프백 목적지가 원격으로 갔다")
+        // 이름이 127 로 시작할 뿐인 곳은 그대로 간다.
+        val s = connect(relay)
+        s.send("CONNECT 127.example.test:443 HTTP/1.1\r\n" + auth(relay) + "\r\n")
+        assertEquals(200, s.head().status)
+    }
+
+    @Test
     fun 머리가_너무_크면_431() {
         val up = keep(FakeUpstream())
         val relay = relayTo(up.port)

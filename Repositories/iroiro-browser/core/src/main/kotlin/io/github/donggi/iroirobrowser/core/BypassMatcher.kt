@@ -16,12 +16,14 @@ import java.net.URL
  * - 무늬 없는 점 네 개의 IPv4(`192.168.1.10`)는 그 주소 하나(크로미움의 IP 규칙).
  * - IP 대역 — 주소가 IP 로 적혔을 때만(이름을 풀지 않는다), 앞 N 비트. 대역 주소의 나머지 비트는 보지 않는다(`10.1.2.3/8` 은 10.0.0.0/8).
  * - `<local>` — 점이 없고 IP 가 아닌 이름.
- * - 크로미움이 늘 거는 암묵 규칙(이 앱은 `<-loopback>` 을 넣지 않는다) — `localhost`, 루프백(127.0.0.0/8·`::1`), 링크 로컬(169.254.0.0/16·
- *   `fe80::/10`).
+ * - 크로미움이 늘 거는 암묵 규칙(`localhost`·`*.localhost`, 루프백 127.0.0.0/8·`::1`, 링크 로컬 169.254.0.0/16·`fe80::/10` — IPv4 를 실은
+ *   IPv6 꼴도)은 **뺀다**: 이 앱은 WebView 의 길 맨 끝에 `<-loopback>` 을 넣는다(`NetworkPath.buildConfig` — 이 기기 안의 주소를 열지 않는다).
+ *   그래서 그런 주소는 어느 규칙보다 먼저 '바로 아님' 이다.
  *
  * 크로미움과 다른 것 — 모두 '여기는 프록시' 쪽이다:
- * 1. `*.localhost` — 크로미움은 스스로 루프백으로 풀어 바로 가지만 앱의 HTTP 는 시스템 DNS 로 푼다(망의 DNS 가 공인 주소를 줄 수 있다).
- * 2. 끝에 점이 있는 이름(`nas.local.`·`localhost.`·`10.0.0.1.`) — 크로미움은 `localhost.` 를 암묵 규칙으로 보고 IPv4 의 끝 점을 뗀다.
+ * 1. 루프백·링크 로컬의 IP 글자와 `localhost`·`*.localhost` — 넓은 대역(`64.0.0.0/2`)이나 `<local>` 이 덮어도 바로 가지 않는다(크로미움도
+ *    `<-loopback>` 이 맨 끝이라 같다).
+ * 2. 끝에 점이 있는 이름(`nas.local.`·`10.0.0.1.`) — 크로미움은 IPv4 의 끝 점을 뗀다.
  * 3. 점 네 개의 십진 꼴이 아닌 IPv4(`127.1`·`0x7f.0.0.1`·`010.0.0.1`·`2130706433`·앞의 0) — 크로미움은 IPv4 로 고쳐 읽지만 자바·OkHttp 가
  *    같은 주소에 붙는다고 보일 수 없다. 끝 칸이 숫자인 그 밖의 이름(`foo.123` — 크로미움에는 깨진 주소)도.
  * 4. 사용자 정보가 든 주소(`user@host`), 포트가 1~65535 밖, ASCII 밖의 글자·`%`·`\`·빈칸 따위가 든 호스트, 빈 호스트 — 자바·OkHttp·크로미움이
@@ -101,7 +103,9 @@ class BypassMatcher(bypass: Bypass) {
             if (host.length < 3 || !host.endsWith(']')) return false
             val address = IpLiterals.ipv6Bytes(host.substring(1, host.length - 1)) ?: return false
             // 호스트 무늬는 괄호가 든 글자에 맞을 수 없고(무늬에 괄호가 없다), `<local>` 은 IP 를 보지 않는다.
-            return isLoopbackOrLinkLocalV6(address) || blocks.any { it.contains(address) }
+            // 루프백·링크 로컬은 바로 가지 않는다 — WebView 의 길에서 암묵 예외를 뺐다(`<-loopback>`, 11-30 사용자 결정: 이 기기 안의 주소를 열지 않는다).
+            if (IpLiterals.isLoopback(address) || IpLiterals.isLinkLocal(address)) return false
+            return blocks.any { it.contains(address) }
         }
         if (host.any { it.code >= 0x80 }) return false
         val h = asciiLower(host)
@@ -109,9 +113,11 @@ class BypassMatcher(bypass: Bypass) {
         if (IpLiterals.endsInNumber(h)) {
             // 크로미움이 IPv4 로 읽는 꼴 — 점 네 개의 십진 꼴이면 그 글자가 크로미움의 `url.host()` 와 같다. 아니면 프록시.
             val address = IpLiterals.ipv4Bytes(h) ?: return false
-            return isLoopbackOrLinkLocalV4(address) || blocks.any { it.contains(address) } || matchesSuffix(h)
+            if (IpLiterals.isLoopback(address) || IpLiterals.isLinkLocal(address)) return false
+            return blocks.any { it.contains(address) } || matchesSuffix(h)
         }
-        return h == LOCALHOST || h in exactHosts || matchesSuffix(h) || (simpleHostnames && '.' !in h)
+        if (h == LOCALHOST || h.endsWith(".$LOCALHOST")) return false
+        return h in exactHosts || matchesSuffix(h) || (simpleHostnames && '.' !in h)
     }
 
     private fun matchesSuffix(host: String): Boolean = suffixes.any { host.length > it.length && host.endsWith(it) }
@@ -169,19 +175,6 @@ class BypassMatcher(bypass: Bypass) {
             val bytes = IpLiterals.ipv4Bytes(address) ?: (if (':' in address) IpLiterals.ipv6Bytes(address) else null) ?: return null
             if (bits > bytes.size * 8) return null
             return Block(bytes, bits)
-        }
-
-        /** 크로미움의 `IPAddress::IsLoopback`·`IsLinkLocal`(IPv4 쪽) — 127.0.0.0/8, 169.254.0.0/16. */
-        fun isLoopbackOrLinkLocalV4(a: ByteArray): Boolean {
-            val first = a[0].toInt() and 0xff
-            return first == 127 || (first == 169 && (a[1].toInt() and 0xff) == 254)
-        }
-
-        /** 같은 것의 IPv6 쪽 — `::1`, `fe80::/10`. IPv4 를 실은 꼴은 보지 않는다. */
-        fun isLoopbackOrLinkLocalV6(a: ByteArray): Boolean {
-            if ((a[0].toInt() and 0xff) == 0xfe && (a[1].toInt() and 0xc0) == 0x80) return true
-            for (i in 0 until 15) if (a[i].toInt() != 0) return false
-            return a[15].toInt() == 1
         }
     }
 }

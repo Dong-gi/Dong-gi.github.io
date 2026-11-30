@@ -99,7 +99,7 @@ class ProxySettings(
 
 /**
  * 프록시를 거치지 않는 곳. WebView(`ProxyConfig.addBypassRule`)가 받는 꼴로 만든다 — 호스트 무늬(`*.local`), IP 대역(`10.0.0.0/8`),
- * 점 없는 이름(`bypassSimpleHostnames`). 루프백·링크 로컬은 WebView 가 이미 거른다(그래도 확장처럼 적어 둔다).
+ * 점 없는 이름(`bypassSimpleHostnames`). 루프백·링크 로컬은 예외가 되지 않는다([isLocalRule] — 이 기기 안의 주소를 열지 않는다).
  *
  * **IP 대역은 IP 로 적힌 주소에만** 걸린다(WebView 는 예외를 가리려고 이름을 풀지 않는다 — 실험 bypass-control). 사설망이 아닌 대역을
  * 넣으면 그 주소로는 **실제 IP 가 드러난다** — 설정 화면이 알린다.
@@ -117,15 +117,38 @@ data class Bypass(
         hosts.forEach { add(it) }
         cidrs.forEach { add(it) }
         if (privateNetworks) PRIVATE_NETWORKS.forEach { add(it) }
-    }.toList()
+    }.filterNot(::isLocalRule)
 
     companion object {
         val PRIVATE_NETWORKS = listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 
-        /** 기본 예외 — 옛 확장의 기본값에서 PC 에서만 뜻이 있던 테더링 대역(`10.42.0.0/24`·`192.168.49.0/24`)을 뺀 것. */
+        /**
+         * 이 기기 안(루프백)·링크 로컬을 가리키는 규칙인가 — 그런 규칙은 WebView 에 넘기지 않는다(11-30 사용자 결정: 이 브라우저는 이 기기 안의
+         * 주소를 바로 열지 않는다. 같은 기기의 다른 앱이 127.0.0.1 에서 중계의 realm 으로 401 을 내 세션 계정을 받아 가던 길을 닫는다).
+         * 예전 기본값(`localhost`·`127.0.0.0/8`·`169.254.0.0/16`)이 저장된 설정에도 듣게 여기서 거른다.
+         */
+        fun isLocalRule(rule: String): Boolean = isLoopbackRule(rule) || isLinkLocalRule(rule)
+
+        /** `localhost`·그 아래 이름, 루프백의 주소·대역(127.x·`::1`)인가 — 이름만 닮은 것(`127.example.com`)은 아니다. */
+        fun isLoopbackRule(rule: String): Boolean {
+            val r = rule.trim().lowercase(Locale.ROOT)
+            if (r == "localhost" || r.endsWith(".localhost")) return true
+            return ruleAddress(r)?.let(IpLiterals::isLoopback) ?: false
+        }
+
+        /** 링크 로컬의 주소·대역(169.254.x·`fe80::/10`)인가. */
+        fun isLinkLocalRule(rule: String): Boolean = ruleAddress(rule.trim().lowercase(Locale.ROOT))?.let(IpLiterals::isLinkLocal) ?: false
+
+        /** 규칙이 IP 주소나 대역이면 그 주소의 바이트(길이는 보지 않는다 — 대역의 첫 주소로 가린다). */
+        private fun ruleAddress(rule: String): ByteArray? {
+            val address = rule.removePrefix("[").substringBefore('/').substringBefore(']')
+            return IpLiterals.ipv4Bytes(address) ?: IpLiterals.ipv6Bytes(address)
+        }
+
+        /** 기본 예외 — 옛 확장의 기본값에서 PC 에서만 뜻이 있던 테더링 대역(`10.42.0.0/24`·`192.168.49.0/24`)과 이 기기 안의 주소를 뺀 것. */
         val DEFAULT = Bypass(
-            hosts = listOf("localhost", "*.local", "*.internal"),
-            cidrs = listOf("127.0.0.0/8", "169.254.0.0/16"),
+            hosts = listOf("*.local", "*.internal"),
+            cidrs = emptyList(),
             privateNetworks = true,
             simpleHostnames = true,
         )
@@ -159,7 +182,9 @@ data class Bypass(
             if (!wildcard && IpLiterals.endsInNumber(ascii) && IpLiterals.ipv4Bytes(ascii) == null) {
                 throw Invalid("IP 주소는 0~255 의 숫자 넷을 점으로 이어 적어 주세요(앞에 0 없이): $raw")
             }
-            return if (wildcard) "*.$ascii" else ascii
+            val rule = if (wildcard) "*.$ascii" else ascii
+            rejectLocal(rule, raw)
+            return rule
         }
 
         /**
@@ -182,7 +207,15 @@ data class Bypass(
             val max = if (v4) 32 else 128
             val len = if (slash < 0) max else s.substring(slash + 1).toIntOrNull() ?: throw Invalid("대역의 길이가 숫자가 아닙니다: $raw")
             if (len !in 1..max) throw Invalid("대역의 길이는 1~$max 입니다: $raw")
-            return "${addr.lowercase(Locale.ROOT)}/$len"
+            val rule = "${addr.lowercase(Locale.ROOT)}/$len"
+            rejectLocal(rule, raw)
+            return rule
+        }
+
+        /** 듣지 않는 규칙은 받지 않고 까닭을 말한다 — 프록시를 켠 동안 이 기기 안의 주소는 열지 않고, 링크 로컬도 바로 열지 않는다. */
+        private fun rejectLocal(rule: String, raw: String) {
+            if (isLoopbackRule(rule)) throw Invalid("이 기기 안의 주소(127.x·localhost)는 예외로 둘 수 없습니다 — 이 브라우저는 열지 않습니다: $raw")
+            if (isLinkLocalRule(rule)) throw Invalid("링크 로컬 주소(169.254.x·fe80::)는 예외로 둘 수 없습니다 — 프록시를 켠 동안 바로 열지 않습니다: $raw")
         }
 
         /** 사설망(RFC 1918·고유 지역)·루프백·링크 로컬 밖의 대역인가 — 그런 대역은 실제 IP 를 드러낸다(설정 화면의 경고). */

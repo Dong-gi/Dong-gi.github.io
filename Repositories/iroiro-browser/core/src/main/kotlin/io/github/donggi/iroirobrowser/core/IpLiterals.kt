@@ -105,4 +105,28 @@ object IpLiterals {
         if (last.all { it in '0'..'9' }) return true
         return last.startsWith("0x") && last.substring(2).all { it in '0'..'9' || it in 'a'..'f' }
     }
+
+    /** 루프백인가 — 127.0.0.0/8·`::1`, IPv4 를 실은 꼴(`::ffff:127.x`)도. [a] 는 [ipv4Bytes]·[ipv6Bytes] 가 준 4 또는 16 바이트. */
+    fun isLoopback(a: ByteArray): Boolean {
+        val v4 = mappedV4(a)
+        if (v4 != null) return (v4[0].toInt() and 0xff) == 127
+        if (a.size != 16) return false
+        for (i in 0 until 15) if (a[i].toInt() != 0) return false
+        return a[15].toInt() == 1
+    }
+
+    /** 링크 로컬인가 — 169.254.0.0/16·`fe80::/10`, IPv4 를 실은 꼴도. */
+    fun isLinkLocal(a: ByteArray): Boolean {
+        val v4 = mappedV4(a)
+        if (v4 != null) return (v4[0].toInt() and 0xff) == 169 && (v4[1].toInt() and 0xff) == 254
+        return a.size == 16 && (a[0].toInt() and 0xff) == 0xfe && (a[1].toInt() and 0xc0) == 0x80
+    }
+
+    /** IPv4 주소이거나 IPv4 를 실은 IPv6(`::ffff:a.b.c.d`)이면 그 4 바이트. */
+    private fun mappedV4(a: ByteArray): ByteArray? = when {
+        a.size == 4 -> a
+        a.size == 16 && (0 until 10).all { a[it].toInt() == 0 } && (a[10].toInt() and 0xff) == 0xff && (a[11].toInt() and 0xff) == 0xff ->
+            a.copyOfRange(12, 16)
+        else -> null
+    }
 }
