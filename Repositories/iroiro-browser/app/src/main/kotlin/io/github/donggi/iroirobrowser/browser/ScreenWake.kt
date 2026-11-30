@@ -29,6 +29,9 @@ class PlayingMedia {
 
     private val frames = HashMap<String, Entry>()
 
+    /** 재생 중이라고 알린 틀들 — 통로가 틀 목록을 줄일 때 남긴다(PageBridge.trimFrames). */
+    fun activeFrames(): Set<String> = frames.filterValues { it.state != State.NONE }.keys
+
     /** 틀 [frame] 의 알림(시각 [now] — 밀리초, 단조) — 합친 상태가 바뀌었으면 true. 재생 중이 아니면 그 틀을 잊는다. */
     fun report(frame: String, audible: Boolean, video: Boolean, now: Long): Boolean {
         val before = state(now)

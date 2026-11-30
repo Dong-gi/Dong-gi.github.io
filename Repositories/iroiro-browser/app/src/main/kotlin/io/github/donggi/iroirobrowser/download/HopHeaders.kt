@@ -14,12 +14,19 @@ import io.github.donggi.iroirobrowser.core.Referrer
 internal object HopHeaders {
 
     /** 머리 — 이 홉 [url] 의 Referer 는 [referer](부르는 쪽이 홉마다 지은 것, null 이면 싣지 않는다), [extra] 는 맨 나중에 덮는다. */
-    fun of(userAgent: String, referer: String?, url: String, extra: Map<String, String> = emptyMap()): Map<String, String> =
+    fun of(
+        userAgent: String,
+        referer: String?,
+        url: String,
+        extra: Map<String, String> = emptyMap(),
+        cookies: Boolean = true,
+    ): Map<String, String> =
         buildMap {
             put("User-Agent", userAgent)
             put("Accept", "*/*")
             referer?.let { put("Referer", it) }
-            CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotEmpty() }?.let { put("Cookie", it) }
+            // [cookies] 가 거짓이면 싣지 않는다 — 사용자가 고르지 않은 요청(찾은 재생목록을 뒤에서 읽기)이 다른 사이트로 갈 때(MediaProbe).
+            if (cookies) CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotEmpty() }?.let { put("Cookie", it) }
             putAll(extra)
         }
 
@@ -28,8 +35,13 @@ internal object HopHeaders {
      * 한 번 지은 값을 모든 홉(넘겨주기·HLS·DASH 의 조각·재생목록·열쇠)에 실으면, 처음 주소가 쪽과 같은 출처일 때 쪽의 전체 주소(질의 포함)가
      * 다른 출처의 서버에 간다.
      */
-    fun fromPage(userAgent: String, page: String?, hop: String, extra: Map<String, String> = emptyMap()): Map<String, String> =
-        of(userAgent, Referrer.strictOriginWhenCrossOrigin(page, hop), hop, extra)
+    fun fromPage(
+        userAgent: String,
+        page: String?,
+        hop: String,
+        extra: Map<String, String> = emptyMap(),
+        cookies: Boolean = true,
+    ): Map<String, String> = of(userAgent, Referrer.strictOriginWhenCrossOrigin(page, hop), hop, extra, cookies)
 
     /** 응답(넘겨주기 포함)이 준 쿠키를 WebView 의 저장소에 — [io.github.donggi.iroirobrowser.net.HttpFetcher.get] 의 `onSetCookie`. */
     val storeCookies: (String, List<String>) -> Unit = { url, values -> values.forEach { CookieManager.getInstance().setCookie(url, it) } }

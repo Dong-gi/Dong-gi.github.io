@@ -23,15 +23,26 @@ object ExternalLinks {
                 Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
             } catch (e: URISyntaxException) {
                 return null
+            } catch (e: RuntimeException) {
+                // `Intent.parseUri` 는 수가 아닌 값(`i.a=b`·`launchFlags=zz`)에 NumberFormatException 을 그대로 던진다 — 쪽의 고리 하나로 앱이 죽었다.
+                return null
             }
             intent.addCategory(Intent.CATEGORY_BROWSABLE)
             intent.component = null
             intent.selector = null
             intent.flags = intent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION).inv()
-            return intent
+            return intent.takeUnless { isLocalData(it.data) }
         }
-        return Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+        val data = Uri.parse(url)
+        if (isLocalData(data)) return null
+        return Intent(Intent.ACTION_VIEW, data).addCategory(Intent.CATEGORY_BROWSABLE)
     }
+
+    /**
+     * 이 기기의 자료를 가리키는 데이터(`file:`·`content:`)인가 — 그런 인텐트는 짓지 않는다. `file:` 은 플랫폼이 `startActivity` 에서
+     * FileUriExposedException(런타임 예외)을 던지고(`intent:…;scheme=file` 고리 하나로 앱이 죽었다), `content:` 는 쪽이 다른 앱의 자료를 겨냥하는 길이다.
+     */
+    private fun isLocalData(data: Uri?): Boolean = data?.scheme?.lowercase(Locale.ROOT).let { it == "file" || it == "content" }
 
     /** `intent:` 의 `S.browser_fallback_url` — 받을 앱이 없을 때 대신 열 http(s) 주소. */
     fun fallbackUrl(url: String): String? {
@@ -39,6 +50,9 @@ object ExternalLinks {
         val intent = try {
             Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
         } catch (e: URISyntaxException) {
+            return null
+        } catch (e: RuntimeException) {
+            // [intentFor] 와 같다 — 수가 아닌 값의 NumberFormatException.
             return null
         }
         return intent.getStringExtra("browser_fallback_url")?.takeIf {

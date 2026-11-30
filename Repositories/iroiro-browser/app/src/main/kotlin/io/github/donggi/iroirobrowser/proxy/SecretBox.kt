@@ -16,13 +16,22 @@ internal object SecretBox {
 
     fun seal(plain: String): String = cipher.seal(plain)
 
+    /** [seal] — 잠그지 못하면 null(키 저장소의 실패는 GeneralSecurityException 일 수도, 런타임 예외일 수도 있다). */
+    fun sealOrNull(plain: String): String? = try {
+        cipher.seal(plain)
+    } catch (e: GeneralSecurityException) {
+        null
+    } catch (e: RuntimeException) {
+        null
+    }
+
     fun open(blob: String): String? = try {
         cipher.open(blob)
     } catch (e: GeneralSecurityException) {
         null
-    } catch (e: IllegalArgumentException) {
-        null
-    } catch (e: IndexOutOfBoundsException) {
+    } catch (e: RuntimeException) {
+        // 꼴이 틀렸거나(IllegalArgumentException·IndexOutOfBoundsException) 키 저장소가 실패했다 — AndroidKeyStore 는 런타임 예외
+        // (ProviderException 'Keystore operation failed' 등)도 던진다. 앱이 뜰 때 설정을 읽는 자리라 놓치면 뜰 때마다 죽는다.
         null
     }
 }

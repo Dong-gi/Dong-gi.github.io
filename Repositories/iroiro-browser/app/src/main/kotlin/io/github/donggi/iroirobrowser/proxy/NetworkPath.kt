@@ -314,18 +314,21 @@ class NetworkPath(context: Context, private val store: SettingsStore) {
      * **길이 그대로면 다시 세우지 않는다**([ProxySettings.sameRoute]) — 저장만 하고(출구 확인 주소가 바뀌었으면 출구를 다시 본다) 판도 그대로다.
      * 다시 세우면 열린 쪽을 모두 다시 부르고 옛 중계를 지나던 받기가 끊긴다.
      */
-    fun update(newSettings: ProxySettings, then: () -> Unit = {}) {
+    fun update(newSettings: ProxySettings, then: () -> Unit = {}): Boolean {
         val old = settings
-        store.save(newSettings)
+        // 비밀번호가 그대로면 저장된 잠긴 값을 건드리지 않는다(스위치로 켜고 끌 때마다 기기 키로 다시 잠그지 않는다 — 키 저장소가 잠깐 실패해도
+        // 스위치가 듣고, 열지 못해 빈 값으로 읽힌 비밀번호가 저장된 것을 지우지 않는다). 잠그지 못하면 저장하지 않고 거짓 — 부른 쪽이 알린다.
+        if (!store.save(newSettings, keepSecret = newSettings.password == old.password)) return false
         settings = newSettings
         if (newSettings.sameRoute(old)) {
             publishRoute()
             if (newSettings.exitCheckUrl != old.exitCheckUrl) checkExit()
             then()
-            return
+            return true
         }
         restartRelay()
         if (webViewEngaged) prepare(then) else then()
+        return true
     }
 
     /**
@@ -405,7 +408,8 @@ class NetworkPath(context: Context, private val store: SettingsStore) {
             setState(State(Phase.OFF))
             return
         }
-        val upstream = if (s.isComplete) UpstreamProxy(true, s.host.trim(), s.port, s.user, s.password) else null
+        // 끝의 점(FQDN 꼴)은 뗀다 — 남으면 중계가 TLS 의 SNI 를 짓지 못한다(ProxySettings.connectHost).
+        val upstream = if (s.isComplete) UpstreamProxy(true, ProxySettings.connectHost(s.host), s.port, s.user, s.password) else null
         val gen = generation
         relay = LocalRelay(
             upstream,
@@ -443,6 +447,7 @@ class NetworkPath(context: Context, private val store: SettingsStore) {
             when {
                 reason == "not-configured" -> R.string.relay_page_not_configured
                 reason == "upstream-unreachable" || reason == "upstream-closed" -> R.string.relay_page_unreachable
+                reason == "upstream-timeout" -> R.string.relay_page_timeout
                 reason == "upstream-auth" -> R.string.relay_page_auth
                 reason.startsWith("upstream-status-") -> R.string.relay_page_refused
                 else -> R.string.relay_page_other

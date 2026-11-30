@@ -118,7 +118,7 @@ class DownloadRefererTest {
     @Test
     fun 내려받기는_홉마다_쪽에서_Referer_를_짓는다() {
         val hop = source("download/HopHeaders.kt")
-        assertTrue(body(hop, "fun fromPage(").contains("of(userAgent, Referrer.strictOriginWhenCrossOrigin(page, hop), hop, extra)"))
+        assertTrue(body(hop, "fun fromPage(").contains("of(userAgent, Referrer.strictOriginWhenCrossOrigin(page, hop), hop, extra, cookies)"))
         // 머리를 짓는 곳은 HopHeaders 하나 — 내려받기·미리 읽기가 따로 짓지 않는다.
         for (path in listOf("download/DownloadCenter.kt", "browser/MediaProbe.kt")) {
             val text = source(path)

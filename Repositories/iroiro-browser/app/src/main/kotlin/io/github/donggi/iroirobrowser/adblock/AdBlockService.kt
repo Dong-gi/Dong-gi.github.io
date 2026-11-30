@@ -98,7 +98,7 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
             saveLists()
             prefs.edit().putBoolean(K_DEFAULTS_V2, true).apply()
         }
-        worker.execute {
+        task {
             rebuild()
             // 켠 목록을 아직 한 번도 받지 않았으면(처음 깔았다) 받는다 — 켤 때마다 받지는 않는다.
             if (lists.any { it.enabled && !file(it).exists() }) update(force = false, onlyMissing = true)
@@ -119,7 +119,7 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastRetry < RETRY_GAP_MS) return
         lastRetry = now
-        worker.execute {
+        task {
             if (lists.any { it.enabled && !file(it).exists() }) update(force = false, onlyMissing = true)
         }
     }
@@ -166,7 +166,7 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
     fun setListEnabled(list: FilterList, on: Boolean) {
         list.enabled = on
         saveLists()
-        worker.execute {
+        task {
             if (on && !file(list).exists()) update(force = true, only = list) else rebuild()
         }
         notifyChanged()
@@ -178,7 +178,7 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         val list = FilterList("custom-" + Integer.toHexString(url.hashCode()) + "-" + (System.currentTimeMillis() % 100000), title, url, builtin = false)
         listStore += list
         saveLists()
-        worker.execute { update(force = true, only = list) }
+        task { update(force = true, only = list) }
         notifyChanged()
         return list
     }
@@ -187,7 +187,7 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         if (list.builtin) return
         listStore -= list
         saveLists()
-        worker.execute {
+        task {
             file(list).delete()
             rebuild()
         }
@@ -195,36 +195,51 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
     }
 
     /** '지금 갱신' — 켠 목록을 모두 다시 묻는다(만료와 Wi-Fi 설정을 보지 않는다 — 사용자가 누른 것이다). */
-    fun updateNow(done: () -> Unit = {}) = worker.execute {
+    fun updateNow(done: () -> Unit = {}) = task(done) {
         update(force = true)
-        main.post(done)
     }
 
     /** 하루 한 번의 갱신([AdBlockUpdateJob]) — 만료가 지난 것만. Wi-Fi 에서만이면 데이터 요금제에서는 건너뛴다. */
-    fun updateDue(done: () -> Unit) = worker.execute {
+    fun updateDue(done: () -> Unit) = task(done) {
         if (!wifiOnly || isUnmetered()) update(force = false)
-        main.post(done)
     }
 
     // ── 일꾼 ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * 일꾼의 일 하나 — 뜻밖의 예외(런타임)를 여기서 잡는다. 일꾼 스레드 밖으로 나가면 앱이 죽는다(하루 한 번의 갱신이면 뒤에서 말없이).
+     * [done] 은 실패해도 메인 스레드에서 부른다(갱신 일감이 끝났다고 알려야 한다).
+     */
+    private fun task(done: (() -> Unit)? = null, block: () -> Unit) = worker.execute {
+        try {
+            block()
+        } catch (e: RuntimeException) {
+            debugLog("adblock task failed ${e.javaClass.simpleName}")
+        }
+        if (done != null) main.post(done)
+    }
 
     /** 일꾼 스레드에서. 목록을 받고(필요한 것만) 엔진을 다시 짓는다. */
     private fun update(force: Boolean, only: FilterList? = null, onlyMissing: Boolean = false) {
         busy = true
         notifyChanged()
-        var changed = false
-        val now = System.currentTimeMillis()
-        for (list in lists) {
-            if (!list.enabled || (only != null && list !== only)) continue
-            val f = file(list)
-            if (onlyMissing && f.exists()) continue
-            if (!force && f.exists() && now - list.lastSuccess < list.expiresMs) continue
-            changed = fetch(list) || changed
+        try {
+            var changed = false
+            val now = System.currentTimeMillis()
+            for (list in lists) {
+                if (!list.enabled || (only != null && list !== only)) continue
+                val f = file(list)
+                if (onlyMissing && f.exists()) continue
+                if (!force && f.exists() && now - list.lastSuccess < list.expiresMs) continue
+                changed = fetch(list) || changed
+            }
+            saveLists()
+            if (changed) rebuild()
+        } finally {
+            // 무엇이 던져도 '받는 중' 으로 남기지 않는다.
+            busy = false
+            notifyChanged()
         }
-        saveLists()
-        if (changed) rebuild()
-        busy = false
-        notifyChanged()
     }
 
     /** 목록 하나를 받는다. 새 글을 받았으면 true. 길이 아직 없으면 연결을 열지 않고 '프록시가 준비되지 않았습니다'(아래 catch — NetErrors). */
@@ -239,8 +254,9 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
                     buildMap {
                         put("User-Agent", AppUserAgent.of(app))
                         if (f.exists()) {
-                            list.etag?.let { put("If-None-Match", it) }
-                            list.lastModified?.let { put("If-Modified-Since", it) }
+                            // 서버가 준 값을 그대로 되돌려 보내는 머리다 — 제어 글자가 든 값은 싣지 않는다(headerSafe: 실으면 플랫폼이 던진다).
+                            headerSafe(list.etag)?.let { put("If-None-Match", it) }
+                            headerSafe(list.lastModified)?.let { put("If-Modified-Since", it) }
                         }
                     }
                 },
@@ -266,8 +282,8 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
                             out.failWrite(stream)
                             throw e
                         }
-                        list.etag = r.header("ETag")
-                        list.lastModified = r.header("Last-Modified")
+                        list.etag = headerSafe(r.header("ETag"))
+                        list.lastModified = headerSafe(r.header("Last-Modified"))
                         list.expiresMs = expiresOf(text)
                         list.lastSuccess = System.currentTimeMillis()
                         list.error = null
@@ -285,12 +301,27 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
             list.error = NetErrors.describe(e)
             debugLog("adblock list ${list.id} failed ${e.javaClass.simpleName}")
             false
+        } catch (e: RuntimeException) {
+            // 틀린 주소·머리 따위로 플랫폼의 HTTP 가 던진 것 — 이 목록만 실패로 적고 나머지는 잇는다.
+            list.error = ERR_NOT_FETCHED
+            debugLog("adblock list ${list.id} failed ${e.javaClass.simpleName}")
+            false
         }
     }
 
     /** 일꾼 스레드에서. 켠 목록의 글로 엔진을 다시 짓는다. */
     private fun rebuild() {
         busy = true
+        try {
+            rebuildEngine()
+        } finally {
+            // 무엇이 던져도 '짓는 중' 으로 남기지 않는다(남으면 못 받은 목록을 다시 받지 않는다 — retryMissing).
+            busy = false
+        }
+        notifyChanged()
+    }
+
+    private fun rebuildEngine() {
         val parsed = ArrayList<ParsedList>()
         for (list in lists) {
             if (!list.enabled) continue
@@ -308,9 +339,7 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         // 걸음 예산을 넘어 꺼진 정규식 규칙 — 디버그 기록에 규칙의 앞부분만(주소는 싣지 않는다). 요청 스레드에서 불린다.
         val built = if (parsed.isEmpty()) null else AdBlocker(parsed) { rule -> debugLog("adblock regex off ${ListRegex.preview(rule.text)}") }
         engine = built
-        busy = false
         debugLog("adblock ready ${built?.networkRuleCount ?: 0} ${built?.cosmeticRuleCount ?: 0}")
-        notifyChanged()
     }
 
     private fun file(list: FilterList) = File(dir, "${list.id}.txt")
@@ -403,6 +432,14 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         private const val MAX_LIST_BYTES = 16 * 1024 * 1024
         private const val RETRY_GAP_MS = 60_000L
         const val ERR_NOT_A_LIST = "광고 목록이 아닙니다"
+        const val ERR_NOT_FETCHED = "받지 못했습니다"
+
+        /**
+         * 요청 머리에 실어도 되는 값인가 — 제어 글자(U+0000–001F·U+007F)가 들었으면 null. 안드로이드의 `setRequestProperty` 는 그런 값에
+         * IllegalArgumentException 을 던진다(탭만 받는다 — 탭이 든 값도 여기서는 버린다). 서버가 준 `ETag`·`Last-Modified` 를 그대로 되돌려 보내므로
+         * 목록 서버 하나가 다음 갱신 때마다 예외를 내게 할 수 있었다.
+         */
+        internal fun headerSafe(value: String?): String? = value?.takeIf { v -> v.none { it < ' ' || it == '\u007f' } }
 
         /**
          * 들어 있는 목록(주소는 목록이 스스로 밝힌 내려받기 주소). **넷 모두 기본으로 켠다**(사용자 결정 — 꾸준히 갱신되는

@@ -553,6 +553,10 @@ class BrowserActivity : Activity(), PageHost {
         trace("bgplay end tab=${tab.id} pause=$pauseMedia")
         if (pauseMedia) tab.bridge?.mediaControl(play = false)
         (tab.webView as? PageWebView)?.let { view ->
+            // 영상 숨김을 여기서 걷는다 — 아래에서 뷰를 떼면 화면 밖 그리기가 스스로 꺼져(PageWebView.onDetachedFromWindow) syncOffscreen 이
+            // '이미 꺼졌다' 고 건너뛰고, 숨김 스타일이 쪽에 남는다(그 탭으로 돌아가면 소리만 난다).
+            view.drawOffscreen = false
+            hideVideos(tab, view, false)
             if (view.backstaged) {
                 view.backstaged = false
                 view.keepWindowVisible = false
@@ -2078,6 +2082,9 @@ class BrowserActivity : Activity(), PageHost {
                 trace("bookmark removed $url")
                 Toast.makeText(this, R.string.bookmark_removed, Toast.LENGTH_SHORT).show()
             }
+        } else if (!app.library.canBookmark(url)) {
+            // 아주 긴 주소(쪽이 pushState 로 지은 것)는 북마크하지 않는다 — Library.canBookmark.
+            Toast.makeText(this, R.string.bookmark_too_long, Toast.LENGTH_SHORT).show()
         } else {
             app.library.addBookmark(url, tab.title) {
                 trace("bookmark added $url")
@@ -2222,6 +2229,30 @@ class BrowserActivity : Activity(), PageHost {
                     val committed = navigation.didCommit()
                     if (!navigation.isSameDocument) tab.bridge?.onNavigationFinished(if (committed) navigation.url else null)
                     if (committed) onNavigationCommitted(tab, navigation.url, navigation.isSameDocument, since)
+                }
+            })
+            // 커밋 없이 끝난 탐색의 주소와 넘겨주기의 주소는 **그 자리에서**(직접 실행기) 적는다 — 위의 듣개는 메인 스레드에 게시되어 오므로
+            // '다 열었다'(그것도 게시되어 온다)나 인증서 오류보다 늦을 수 있다. 늦으면 [onFinished] 가 커밋되지 않은 주소를 화면의 쪽으로 적는다.
+            WebViewCompat.addNavigationListener(view, { it.run() }, object : NavigationListener {
+                private val origins = HashMap<Navigation, String>()
+
+                override fun onNavigationStarted(navigation: Navigation) {
+                    if (navigation.isSameDocument) return
+                    origins[navigation] = navigation.url
+                    tab.redirectUrl = null
+                }
+
+                override fun onNavigationRedirected(navigation: Navigation) {
+                    // 넘겨주기 뒤의 주소 — 그 홉의 인증서 오류가 주 문서의 것임을 알게([onSslError]).
+                    if (!navigation.isSameDocument) tab.redirectUrl = navigation.url
+                }
+
+                override fun onNavigationCompleted(navigation: Navigation) {
+                    val from = origins.remove(navigation)
+                    if (navigation.isSameDocument) return
+                    val committed = navigation.didCommit()
+                    tab.abortedUrl = if (committed) null else navigation.url
+                    tab.abortedFrom = if (committed) null else from
                 }
             })
         }
@@ -2431,6 +2462,9 @@ class BrowserActivity : Activity(), PageHost {
         address.post { getSystemService(InputMethodManager::class.java).showSoftInput(address, InputMethodManager.SHOW_IMPLICIT) }
     }
 
+    /** 떠 있는 탭 목록 창을 다시 그린다 — 창이 뜬 동안 탭이 밖에서 바뀌면(쪽의 `window.close`·허용된 팝업) 목록에 알려야 한다. 창이 없으면 null. */
+    private var tabsDialogChanged: (() -> Unit)? = null
+
     private fun showTabs() {
         // 줄의 '닫기' 가 제목의 탭 수도 고친다 — 목록만 다시 그리면 닫은 뒤에도 연 때의 수가 남는다.
         var dialog: AlertDialog? = null
@@ -2499,12 +2533,22 @@ class BrowserActivity : Activity(), PageHost {
             .setNegativeButton(R.string.close, null)
             .create()
         dialog = shown
+        // 어댑터는 살아 있는 tabs 를 읽는다 — 알리지 않은 채 수가 바뀌면 다음 누르기에서 ListView 가 던진다(IllegalStateException).
+        val changed = {
+            adapter.notifyDataSetChanged()
+            shown.setTitle(getString(R.string.tabs_count, tabs.size))
+        }
+        tabsDialogChanged = changed
         list.setOnItemClickListener { _, _, position, _ ->
-            select(tabs[position])
+            tabs.getOrNull(position)?.let { select(it) }
             shown.dismiss()
         }
         // 이 창 뒤에 뜬 아래 알림 줄(팝업을 막았다 …)은 창이 가린다 — 창을 닫은 때부터 다시 센다.
-        shown.setOnDismissListener { messages.restartTimer() }
+        shown.setOnDismissListener {
+            // 창이 겹쳐 떴다면 자기 것일 때만 지운다.
+            if (tabsDialogChanged === changed) tabsDialogChanged = null
+            messages.restartTimer()
+        }
         shown.show()
     }
 
@@ -2719,6 +2763,13 @@ class BrowserActivity : Activity(), PageHost {
             renderStart()
             renderError()
         }
+        // 렌더러가 죽어 WebView 를 잃은 지금 탭이면 새로 만들어 연다([select] 가 만들고 tab.url 을 연다) — 그대로 두면 덮개만 걷히고 빈 화면이 남는다.
+        if (tab == current && tab.webView == null) {
+            tab.crashed = false
+            tab.frozen = null
+            select(tab)
+            return
+        }
         whenReady { tab.webView?.loadUrl(url) }
     }
 
@@ -2790,6 +2841,7 @@ class BrowserActivity : Activity(), PageHost {
         // 화면 낭독기는 '탭 3개' 로 — 설명이 화면의 숫자를 덮으므로 수를 함께 둔다.
         tabsButton.contentDescription = getString(R.string.tabs_count, tabs.size)
         renderTabsCaptureMark()
+        tabsDialogChanged?.invoke()
     }
 
     /** 녹화·가로채기 중인 탭이 있으면 탭 단추를 빨갛게 — 다른 탭에 있어도 받는 중임이 보이게. */
@@ -2833,6 +2885,38 @@ class BrowserActivity : Activity(), PageHost {
 
     override fun onFinished(tab: Tab, url: String) {
         trace("finished tab=${tab.id} $url")
+        // 커밋 없이 끝난 탐색에도 '다 열었다' 가 온다(204·멈춤·다른 앱에 넘긴 고리·인증서 오류의 취소) — 화면은 앞 쪽 그대로다. 그 주소를
+        // 주소창·커밋된 주소·사이트 목록·방문 기록·세션에 적으면 쪽이 주소창을 속일 수 있다. 주소창만 커밋된 주소로 되돌린다.
+        // 커밋되지 않았다는 것은 탐색 알림([watchNavigation])이 알려 준다 — 그것을 모르는 WebView 에서는 예전처럼 적는다.
+        val aborted = tab.abortedUrl == url && url != tab.committedUrl
+        val abortedFrom = tab.abortedFrom
+        tab.abortedUrl = null
+        tab.abortedFrom = null
+        if (aborted) {
+            trace("finished uncommitted tab=${tab.id}")
+            if (tab.failedUrl == url) tab.failedUrl = null
+            // 다시 여는 중이던 덮개가 남았으면 단추를 되살린다(아래에서 일찍 돌아가도).
+            tab.error?.takeIf { it.retrying }?.let {
+                it.retrying = false
+                if (tab == current) renderError()
+            }
+            // 더 새 탐색이 떠 있으면(그 사이 주소창에서 다른 주소를 열었다) 그 탐색의 주소·진행을 건드리지 않는다. 주소창의 주소가 이 탐색의
+            // 것 — 끝난 주소이거나, 넘겨주기 전의 처음 주소 — 일 때만 되돌린다.
+            if (tab.url != url && tab.url != abortedFrom) return
+            // 아무것도 커밋되지 않은 탭(새 탭)에서 그 주소의 오류 덮개가 떠 있으면(인증서 오류) 주소를 둔다 — 비우면 시작 화면이 덮개를
+            // 가리고 까닭도 [다시 시도] 도 사라진다.
+            val coverOnBlank = tab.committedUrl.isEmpty() && tab.error?.url == url
+            if (!coverOnBlank) tab.url = tab.committedUrl
+            tab.progress = 100
+            tab.typedNavigation = false
+            if (tab == current) {
+                showUrl()
+                if (!coverOnBlank) renderStart()
+            }
+            renderProgress(tab)
+            scheduleSave()
+            return
+        }
         tab.url = url
         tab.committedUrl = url
         tab.progress = 100
@@ -2918,6 +3002,8 @@ class BrowserActivity : Activity(), PageHost {
      * 읽어 마스터인지 본다(그 아래 재생목록을 숨긴다).
      */
     private fun sniffMedia(tab: Tab, url: String) {
+        // 쪽이 지은 아주 긴 주소는 치지 않는다 — 찾은 미디어의 목록이 주소를 그대로 쥐고(수백 개까지), 잠금을 쥔 채 그 글을 훑는다.
+        if (url.length > MAX_SAVED_URL) return
         val kind = MediaSniffer.classify(url) ?: return
         val change = tab.media.found(url, kind, SystemClock.elapsedRealtime())
         if (change == FoundMediaLog.Change.NONE) return
@@ -3168,7 +3254,8 @@ class BrowserActivity : Activity(), PageHost {
      * 청한 주 문서의 주소(넘겨주기를 따라간 것 — [intercept])나 연 주소로 가린다.
      */
     override fun onSslError(tab: Tab, url: String) {
-        val mainFrame = url.isNotEmpty() && (url == tab.mainUrl || url == tab.url)
+        // 넘겨주기를 거친 홉의 오류도 주 문서의 것이다 — mainUrl 은 처음 요청에만 적힌다(shouldInterceptRequest 는 넘겨주기에 불리지 않는다).
+        val mainFrame = url.isNotEmpty() && (url == tab.mainUrl || url == tab.url || url == tab.redirectUrl)
         trace("ssl error tab=${tab.id} main=$mainFrame $url")
         if (!mainFrame) return
         tab.failedUrl = url
@@ -3216,7 +3303,9 @@ class BrowserActivity : Activity(), PageHost {
         val opened = intent != null && try {
             startActivity(intent)
             true
-        } catch (e: ActivityNotFoundException) {
+        } catch (e: RuntimeException) {
+            // 받을 앱이 없다(ActivityNotFoundException)만이 아니다 — 권한이 필요한 화면(SecurityException) 등, 쪽이 지은 인텐트로 띄우다 나는
+            // 런타임 예외는 모두 '열 앱이 없습니다' 로 끝낸다(잡지 않으면 고리 하나로 앱이 죽는다).
             false
         }
         if (!opened) {

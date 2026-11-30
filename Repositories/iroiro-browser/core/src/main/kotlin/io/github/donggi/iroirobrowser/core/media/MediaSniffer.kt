@@ -56,8 +56,13 @@ object MediaSniffer {
         // 확장자의 숫자(`mp4`·`3gp`)는 번호가 아니다.
         val dot = name.lastIndexOf('.')
         val stem = if (dot > 0) name.substring(0, dot) else name
-        val digits = LAST_DIGITS.find(stem) ?: return null
-        return path.substring(0, slash + 1) + stem.replaceRange(digits.range, "#") + name.substring(stem.length)
+        // 마지막 숫자 묶음을 뒤에서부터 손으로 찾는다 — 정규식으로 찾으면 쪽이 지은 긴 이름(숫자 수만 자)에서 길이의 제곱 시간이 든다.
+        var end = stem.length - 1
+        while (end >= 0 && stem[end] !in '0'..'9') end--
+        if (end < 0) return null
+        var start = end
+        while (start > 0 && stem[start - 1] in '0'..'9') start--
+        return path.substring(0, slash + 1) + stem.replaceRange(start..end, "#") + name.substring(stem.length)
     }
 
     /** 주소 경로의 마지막 이름(디코딩하지 않는다). 없으면 호스트. */
@@ -84,7 +89,4 @@ object MediaSniffer {
         val dot = name.lastIndexOf('.')
         return if (dot < 0) "" else name.substring(dot + 1).lowercase(Locale.ROOT)
     }
-
-    /** 이름의 마지막 숫자 묶음(그 뒤에는 숫자가 없다). */
-    private val LAST_DIGITS = Regex("""\d+(?=\D*$)""")
 }

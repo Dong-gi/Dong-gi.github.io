@@ -160,6 +160,34 @@ class HttpFetcherTest {
     }
 
     @Test
+    fun 호스트를_다르게_읽을_수_있는_홉은_받지_않는다() {
+        // 넘겨주기의 Location 이 사용자 정보(`@`)나 역슬래시를 담으면 같은 사이트 판정·쿠키 저장소·연결이 호스트를 서로 다르게 읽는다 — 그 홉에
+        // 붙지 않는다(붙으면 쿠키가 엉뚱한 곳에 실린다).
+        val victim = keep(Scripted { ok("should-not-be-reached") })
+        val backslash = 92.toChar()
+        val direct = HttpFetcher.Route { Proxy.NO_PROXY }
+        for (location in listOf(
+            "http://victim.test:@127.0.0.1:${victim.port}/c",
+            "http://victim.test~@127.0.0.1:${victim.port}/c",
+            "http://127.0.0.1:${victim.port}$backslash@evil.test/c",
+            "http://127.0.0.1%2e:${victim.port}/c",
+        )) {
+            val first = keep(Scripted { redirectTo(location) })
+            kotlin.test.assertFailsWith<HttpFetcher.UnsafeUrl>(location) { HttpFetcher(direct).get("http://127.0.0.1:${first.port}/start").close() }
+        }
+        assertEquals(emptyList(), victim.startLines.toList())
+        // 처음 주소도 같다. 보통 주소(이름·IP·포트·대괄호 IPv6)는 그대로 받는다.
+        kotlin.test.assertFailsWith<HttpFetcher.UnsafeUrl> { HttpFetcher(direct).get("http://user:pw@127.0.0.1:${victim.port}/").close() }
+        HttpFetcher(direct).get("http://127.0.0.1:${victim.port}/a?x=@y").use { assertEquals(200, it.code) }
+        for (ok in listOf("example.test", "Example_Host.test.", "a-b.example.test:8080", "10.0.0.5:65535", "[::1]", "[2001:db8::1]:8443")) {
+            assertEquals(true, HttpFetcher.plainAuthority(ok), ok)
+        }
+        for (bad in listOf("", "a@b", "a@b@c", "host:", "host:123456", "host:8a", "ho%2est", "ho st", "h" + 0xE9.toChar() + "st", "[::1", "[::1]x", "[g::1]")) {
+            assertEquals(false, HttpFetcher.plainAuthority(bad), bad)
+        }
+    }
+
+    @Test
     fun 오류_응답의_몸도_읽는다() {
         val origin = keep(FakeOrigin())
         HttpFetcher(DIRECT).get("http://127.0.0.1:${origin.port}/missing").use { r ->

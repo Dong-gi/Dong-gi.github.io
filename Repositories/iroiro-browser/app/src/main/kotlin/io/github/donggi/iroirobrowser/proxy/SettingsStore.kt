@@ -35,13 +35,21 @@ class SettingsStore(context: Context) {
     }
 
     @SuppressLint("ApplySharedPref") // 일부러 commit — 아래 주석
-    fun save(s: ProxySettings) {
-        prefs.edit()
+    /**
+     * 저장한다 — 저장했으면 참. [keepSecret] 이면 저장된 잠긴 비밀번호를 그대로 둔다(비밀번호가 바뀌지 않았다 — 켜고 끌 때마다 기기 키로 다시
+     * 잠그지 않는다). 비밀번호를 잠그지 못하면(키 저장소의 실패) **아무것도 쓰지 않고** 거짓.
+     */
+    fun save(s: ProxySettings, keepSecret: Boolean = false): Boolean {
+        val edit = prefs.edit()
+        if (!keepSecret) {
+            val sealed = if (s.password.isEmpty()) null else SecretBox.sealOrNull(s.password) ?: return false
+            edit.putString(K_SECRET, sealed)
+        }
+        edit
             .putBoolean(K_ENABLED, s.enabled)
             .putString(K_HOST, s.host)
             .putInt(K_PORT, s.port)
             .putString(K_USER, s.user)
-            .putString(K_SECRET, if (s.password.isEmpty()) null else SecretBox.seal(s.password))
             .putString(K_BYPASS_HOSTS, s.bypass.hosts.joinToString("\n"))
             .putString(K_BYPASS_CIDRS, s.bypass.cidrs.joinToString("\n"))
             .putBoolean(K_BYPASS_PRIVATE, s.bypass.privateNetworks)
@@ -49,6 +57,7 @@ class SettingsStore(context: Context) {
             .putString(K_EXIT_URL, s.exitCheckUrl)
             // 바로 쓴다(apply 는 나중에 쓴다) — 저장하자마자 앱이 죽어도(사용자가 지움·시스템이 끝냄) 바꾼 길이 남게.
             .commit()
+        return true
     }
 
     /**

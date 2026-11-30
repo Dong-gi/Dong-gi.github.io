@@ -98,6 +98,12 @@ class CaptureSession(
     @Volatile var dropped = 0L
         private set
 
+    /** 쓰기가 실패했다(저장 공간이 찼다 등) — 그 뒤로는 받지 않고 버린다(줄 서 있던 덩이도). 받은 데까지는 온전하다. */
+    @Volatile private var writeFailed = false
+
+    /** 쓰기 실패를 한 번 알렸다(메인 스레드) — 앞서 밀려서 버린 적이 있어도 따로 알린다. */
+    private var failNoticed = false
+
     val started = SystemClock.elapsedRealtime()
 
     private val pending = AtomicLong()
@@ -134,6 +140,13 @@ class CaptureSession(
         if (closed) return false
         val length = (data.size - offset).toLong()
         if (length <= 0) return false
+        if (writeFailed) {
+            // 쓰지 못했다 — 더 받지 않는다. 처음이면 알린다(버린 크기는 막대에 보인다).
+            val first = !failNoticed
+            failNoticed = true
+            dropped += length
+            return first
+        }
         if (pending.get() + length > MAX_PENDING) {
             val b = buffers[sb]
             val init = b != null && b.needsInit && MseSegments.initLength(b.mime, data, offset) > 0
@@ -147,9 +160,12 @@ class CaptureSession(
         val queued = execute {
             try {
                 val b = buffers[sb]
+                // 앞 덩이의 쓰기가 실패했으면 줄 서 있던 덩이도 쓰지 않는다 — 쓰면 가운데가 빈 파일이 된다.
+                if (writeFailed) return@execute
                 if (b == null) trace("capture data for unknown sb=$sb") else write(b, tsoSeconds, data, offset)
             } catch (e: IOException) {
-                // 쓰지 못한 것은 버린다(저장소가 찼다 등) — 저장할 때 받은 만큼만 담는다.
+                // 쓰지 못했다(저장소가 찼다 등) — 장부는 write 가 되돌렸다. 더 받지 않고 다음 덩이에서 한 번 알린다. 저장하면 받은 데까지 담긴다.
+                writeFailed = true
                 trace("capture write failed ${e.javaClass.simpleName}")
             } catch (e: RuntimeException) {
                 trace("capture write failed ${e.javaClass.simpleName} ${e.message}")
@@ -168,26 +184,37 @@ class CaptureSession(
         val tsoUs = if (tsoSeconds.isFinite()) (tsoSeconds * 1_000_000).toLong() else 0L
         val initLength = if (b.needsInit) MseSegments.initLength(b.mime, data, offset) else 0
         val current = b.runs.lastOrNull()
+        // 장부(lastInit·runs·bytes)는 **파일에 쓴 뒤에** 고친다 — 쓰기가 실패하면(저장 공간이 찼다) 일부만 쓰인 파일을 장부의 길이로 되자르고
+        // 던진다. 먼저 고치면 그 뒤 조각들의 자리가 모두 어긋난다.
+        var newInit: ByteArray? = null
+        var prefix: ByteArray? = null
+        var hash = 0
         var opened = true
         when {
             initLength > 0 -> {
-                b.lastInit = data.copyOfRange(offset, offset + initLength)
-                b.runs += Buffer.Run(b.bytes, 0, tsoUs, b.lastInit.contentHashCode())
+                newInit = data.copyOfRange(offset, offset + initLength)
+                hash = newInit.contentHashCode()
             }
-            !b.needsInit && current == null -> b.runs += Buffer.Run(b.bytes, 0, tsoUs, 0)
+            !b.needsInit && current == null -> Unit
             current == null || (b.needsInit && tsoUs != current.tsoUs) -> {
                 // 초기 조각 없이 새 덩이 — 마지막 초기 조각을 앞에 다시 적는다(없으면 읽을 수 없으니 버린다).
-                val init = b.lastInit ?: return
-                b.runs += Buffer.Run(b.bytes, 0, tsoUs, init.contentHashCode())
-                out.write(init)
-                b.bytes += init.size
-                b.grow(b.runs.last(), init.size.toLong())
+                prefix = b.lastInit ?: return
+                hash = prefix.contentHashCode()
             }
             else -> opened = false
         }
-        out.write(data, offset, length)
-        b.bytes += length
-        b.grow(b.runs.last(), length.toLong())
+        try {
+            prefix?.let { out.write(it) }
+            out.write(data, offset, length)
+        } catch (e: IOException) {
+            runCatching { out.channel.truncate(b.bytes) }
+            throw e
+        }
+        if (newInit != null) b.lastInit = newInit
+        if (opened) b.runs += Buffer.Run(b.bytes, 0, tsoUs, hash)
+        val wrote = (prefix?.size ?: 0) + length
+        b.bytes += wrote
+        b.grow(b.runs.last(), wrote.toLong())
         b.lastTsoUs = tsoUs
         if (opened || SystemClock.elapsedRealtime() - metaAt >= META_MS) saveMeta()
     }
@@ -396,6 +423,12 @@ class RecordingSession(
     @Volatile var dropped = 0L
         private set
 
+    /** 쓰기가 실패했다(저장 공간이 찼다 등) — 그 뒤로는 받지 않고 버린다(줄 서 있던 덩이도). 받은 데까지는 온전하다. */
+    @Volatile private var writeFailed = false
+
+    /** 쓰기 실패를 한 번 알렸다(메인 스레드) — 앞서 밀려서 버린 적이 있어도 따로 알린다. */
+    private var failNoticed = false
+
     /** 요소가 멈춰 녹화도 멈췄다. */
     @Volatile var paused = false
         private set
@@ -434,6 +467,13 @@ class RecordingSession(
         if (closed) return false
         val length = (data.size - offset).toLong()
         if (length <= 0) return false
+        if (writeFailed) {
+            // 쓰지 못했다 — 더 받지 않는다. 처음이면 알린다.
+            val first = !failNoticed
+            failNoticed = true
+            dropped += length
+            return first
+        }
         if (accepted && pending.get() + length > CaptureSession.MAX_PENDING) {
             val first = dropped == 0L
             dropped += length
@@ -443,11 +483,20 @@ class RecordingSession(
         pending.addAndGet(length)
         val queued = execute {
             try {
+                // 앞 덩이의 쓰기가 실패했으면 줄 서 있던 덩이도 쓰지 않는다(이어진 한 줄기라 그 뒤가 깨진다).
+                if (writeFailed) return@execute
                 val o = out ?: FileOutputStream(file, true).also { out = it }
-                o.write(data, offset, length.toInt())
+                try {
+                    o.write(data, offset, length.toInt())
+                } catch (e: IOException) {
+                    // 일부만 쓰였을 수 있다 — 받은 데까지로 되자른다(잘린 덩이 뒤에 다음 덩이가 붙지 않게).
+                    runCatching { o.channel.truncate(bytes) }
+                    throw e
+                }
                 bytes += length
             } catch (e: IOException) {
-                // 버린다.
+                // 쓰지 못했다(저장소가 찼다 등) — 더 받지 않고 다음 덩이에서 한 번 알린다. 저장하면 받은 데까지 담긴다.
+                writeFailed = true
             } finally {
                 pending.addAndGet(-length)
             }

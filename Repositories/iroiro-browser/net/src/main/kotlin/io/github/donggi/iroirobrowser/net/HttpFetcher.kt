@@ -63,6 +63,12 @@ class HttpFetcher(
     /** 이 홉의 길이 없다([Route] 가 null) — 아무 데도 붙지 않았다. */
     class NoRoute : IOException("no route (proxy not ready)")
 
+    /**
+     * 이 홉의 주소를 받지 않는다 — 사용자 정보(`@`)·역슬래시·제어 글자가 있거나 호스트가 ASCII 이름·IP 가 아니다. 그런 주소는 같은 사이트 판정·
+     * 쿠키 저장소·실제 연결이 호스트를 서로 다르게 읽어, 쿠키와 쪽의 머리가 엉뚱한 곳에 실린다(넘겨주기의 Location 으로 온다). 아무 데도 붙지 않았다.
+     */
+    class UnsafeUrl : IOException("unsafe url")
+
     fun get(
         url: String,
         headersFor: (String) -> Map<String, String> = { emptyMap() },
@@ -92,6 +98,7 @@ class HttpFetcher(
             if (code in REDIRECTS && location != null) {
                 c.disconnect()
                 if (++hops > maxRedirects) throw TooManyRedirects(url)
+                if (!plain(location)) throw UnsafeUrl()
                 current = try {
                     URL(u, location).toString()
                 } catch (e: MalformedURLException) {
@@ -104,16 +111,43 @@ class HttpFetcher(
     }
 
     private fun parse(url: String): URL {
+        if (!plain(url)) throw UnsafeUrl()
         val u = try {
             URL(url)
         } catch (e: MalformedURLException) {
             throw IOException("bad url", e)
         }
         if (u.protocol != "http" && u.protocol != "https") throw UnsupportedScheme(url)
+        if (u.userInfo != null || !plainAuthority(u.authority.orEmpty())) throw UnsafeUrl()
         return u
     }
 
     companion object {
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+
+        /** 역슬래시(92)·제어 글자가 없는가 — 크로미움·OkHttp 는 역슬래시를 `/` 로 읽어, 그런 주소는 읽는 곳마다 호스트가 갈린다. */
+        private fun plain(text: String): Boolean = text.none { it.code == 92 || it < ' ' || it.code == 0x7f }
+
+        /**
+         * 받는 권한부 — `호스트[:포트]` 뿐이다. 호스트는 ASCII 글자·숫자·`.`·`-`·`_` 이거나 대괄호로 싼 IPv6. 사용자 정보(`@`)·`%`·ASCII 밖의
+         * 글자가 있으면 이 앱의 판정(`Request.hostOf`)·WebView 의 쿠키 저장소·연결(OkHttp)이 서로 다른 호스트를 읽을 수 있다.
+         */
+        internal fun plainAuthority(authority: String): Boolean {
+            val host: String
+            val rest: String
+            if (authority.startsWith("[")) {
+                val close = authority.indexOf(']')
+                if (close < 0) return false
+                host = authority.substring(1, close)
+                rest = authority.substring(close + 1)
+                if (host.isEmpty() || !host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return false
+            } else {
+                val colon = authority.indexOf(':')
+                host = if (colon < 0) authority else authority.substring(0, colon)
+                rest = if (colon < 0) "" else authority.substring(colon)
+                if (host.isEmpty() || !host.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '-' || it == '_' }) return false
+            }
+            return rest.isEmpty() || (rest.length in 2..6 && rest[0] == ':' && rest.drop(1).all { it in '0'..'9' })
+        }
     }
 }

@@ -203,6 +203,8 @@ class HlsTest {
         assertNull(MediaSniffer.seriesKey("https://cdn.test/v/clip.mp4"))
         // 경로의 숫자는 이름이 아니다.
         assertNull(MediaSniffer.seriesKey("https://cdn.test/2024/clip.mp4"))
+        // 쪽이 지은 아주 긴 이름도 곧바로 끝난다(정규식으로 찾던 때는 길이의 제곱 시간이었다).
+        assertEquals("https://x.test/" + "1".repeat(200_000) + "a#.mp4", MediaSniffer.seriesKey("https://x.test/" + "1".repeat(200_000) + "a1.mp4"))
     }
 
     @Test

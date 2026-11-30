@@ -27,6 +27,7 @@ object NetErrors {
             // 프록시를 켰는데 중계가 아직 서지 않았다 — 아무 데도 붙지 않았다(NetworkPath.httpRoute).
             e is HttpFetcher.NoRoute -> PROXY_NOT_READY
             e is HttpFetcher.UnsupportedScheme -> "http·https 가 아닌 주소입니다"
+            e is HttpFetcher.UnsafeUrl -> "받지 않는 꼴의 주소입니다(사용자 정보·역슬래시가 든 주소)"
             e is HttpFetcher.TooManyRedirects -> "넘겨주기가 너무 많습니다"
             e is Streams.TooLarge -> "받은 것이 너무 큽니다"
             e is InterruptedIOException -> "응답이 없습니다(시간 초과)"

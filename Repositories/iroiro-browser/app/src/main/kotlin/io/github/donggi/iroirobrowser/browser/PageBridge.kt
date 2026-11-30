@@ -242,6 +242,9 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
             return
         }
         val frame = o.optString("frame")
+        // 소식이 온 틀을 차례의 맨 뒤로 — 틀 목록을 줄일 때([trimFrames]) 소식이 끊긴(죽은) 틀부터 놓이게. 인사한 차례로 놓으면 쪽을 열 때부터
+        // 있던 살아 있는 틀(퍼가기 재생기)이 먼저 놓인다.
+        frames.remove(frame)?.let { frames[frame] = it }
         when (o.optString("op")) {
             "hello" -> onHello(frame, o.optBoolean("top") && isMainFrame, origin, proxy)
             "blob-start" -> onBlobStart(o, frame)
@@ -332,9 +335,24 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
             }
         }
         frames[frame] = Frame(frame, top, proxy)
+        trimFrames()
         events.trace("bridge hello top=$top frames=${frames.size}")
         captureToken?.takeIf { topSite == captureSite }?.let { post(proxy, JSONObject().put("op", "cap-arm").put("token", it)) }
         blobToken?.let { post(proxy, JSONObject().put("op", "blob-arm").put("token", it)) }
+    }
+
+    /**
+     * 틀 목록이 [MAX_FRAMES] 를 넘으면 오래된 것부터 놓는다([framesToDrop]) — 틀의 문서가 인사할 때마다 늘고 주 틀이 새 문서를 열 때만 비우므로,
+     * 한 문서를 오래 열어 두면(SPA 를 뒤에서 몇 시간 재생 — 광고·위젯 iframe 이 갈린다) 죽은 틀이 끝없이 쌓여 모든 알림이 그 전부에 간다.
+     * 주 틀과 지금 쓰는 틀(녹화·blob 넘겨받기)은 남긴다. 놓인 틀이 아직 살아 있었다면 그 틀의 재생 알림은 다음 문서까지 받지 않는다.
+     */
+    private fun trimFrames() {
+        if (frames.size <= MAX_FRAMES) return
+        val keep = HashSet<String>()
+        recording?.let { keep += it.frame }
+        transfers.values.forEach { keep += it.offer.frame }
+        keep += playing.activeFrames()
+        framesToDrop(frames.values.map { it.id to it.top }, keep, MAX_FRAMES).forEach { frames.remove(it) }
     }
 
     /** 통로는 [isSupported] 일 때만 걸리므로 답장 객체가 있으면 그 기능도 있다(lint 는 다른 함수의 확인을 알아보지 못한다). */
@@ -986,6 +1004,26 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
 
         /** 다시 알릴 유튜브 틀의 수 — 한 문서에 퍼가기가 이보다 많으면 오래된 것부터 놓는다. */
         private const val MAX_YT_FRAMES = 32
+
+        /** 한 문서에서 쥐는 틀의 수 — 넘으면 오래된 것부터 놓는다([trimFrames]). 광고가 많은 쪽도 틀은 수십 개다. */
+        const val MAX_FRAMES = 128
+
+        /**
+         * 놓을 틀의 id — [frames] 는 소식이 온 차례(소식이 끊긴 지 오래된 것이 앞)의 (id, 주 틀인가). [max] 를 넘는 만큼 오래된 것부터 고르되 주 틀과 [keep] 은
+         * 건너뛴다(그래서 다 줄이지 못할 수 있다).
+         */
+        internal fun framesToDrop(frames: List<Pair<String, Boolean>>, keep: Set<String>, max: Int): List<String> {
+            var over = frames.size - max
+            if (over <= 0) return emptyList()
+            val drop = ArrayList<String>()
+            for ((id, top) in frames) {
+                if (over <= 0) break
+                if (top || id in keep) continue
+                drop += id
+                over--
+            }
+            return drop
+        }
 
         /** 실행 세계와 주입 객체의 이름 — 프로세스마다 무작위(쪽은 그 세계를 볼 수 없지만 고정된 이름을 두지 않는다). */
         private val WORLD = randomName("w")

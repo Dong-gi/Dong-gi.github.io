@@ -30,4 +30,24 @@ class DownloadCenterTest {
         assertEquals("https://site.test/watch?v=2", DownloadCenter.takePageToOpen())
         assertNull(DownloadCenter.takePageToOpen())
     }
+
+    @Test
+    fun 이어받기의_206_은_자리를_알_때만_잇는다() {
+        // 물은 자리에서 왔다 — 잇는다.
+        assertEquals(DownloadCenter.Partial.APPEND, DownloadCenter.partialStep(resumeAt = 60_000_000, rangeStart = 60_000_000))
+        // 물은 자리에서 왔어도 전체 길이가 앞서 안 것과 다르면 다른 파일이다(링크 갱신으로 바뀐 주소 등) — 잇지 않는다. 모르면 잇는다.
+        assertEquals(DownloadCenter.Partial.MISMATCH, DownloadCenter.partialStep(60_000_000, 60_000_000, knownTotal = 100_000_000, rangeTotal = 90_000_000))
+        assertEquals(DownloadCenter.Partial.APPEND, DownloadCenter.partialStep(60_000_000, 60_000_000, knownTotal = 100_000_000, rangeTotal = 100_000_000))
+        assertEquals(DownloadCenter.Partial.APPEND, DownloadCenter.partialStep(60_000_000, 60_000_000, knownTotal = -1, rangeTotal = 90_000_000))
+        assertEquals(DownloadCenter.Partial.APPEND, DownloadCenter.partialStep(60_000_000, 60_000_000, knownTotal = 100_000_000, rangeTotal = null))
+        // 묻지 않은 자리에서 왔다 — 다음 시도는 처음부터.
+        assertEquals(DownloadCenter.Partial.MISMATCH, DownloadCenter.partialStep(resumeAt = 60_000_000, rangeStart = 1_000))
+        assertEquals(DownloadCenter.Partial.MISMATCH, DownloadCenter.partialStep(resumeAt = 0, rangeStart = 1_000))
+        // **이어받으려는데 자리를 모른다**(Content-Range 가 없거나 틀린 꼴) — 통째로 온 것으로 읽으면 뒷부분만 든 파일을 '다 받음' 으로 저장한다.
+        assertEquals(DownloadCenter.Partial.MISMATCH, DownloadCenter.partialStep(resumeAt = 60_000_000, rangeStart = null))
+        // 0 에서 왔거나, 묻지 않았는데 자리를 모른다 — 통째로 온 것.
+        assertEquals(DownloadCenter.Partial.WHOLE, DownloadCenter.partialStep(resumeAt = 60_000_000, rangeStart = 0))
+        assertEquals(DownloadCenter.Partial.WHOLE, DownloadCenter.partialStep(resumeAt = 0, rangeStart = 0))
+        assertEquals(DownloadCenter.Partial.WHOLE, DownloadCenter.partialStep(resumeAt = 0, rangeStart = null))
+    }
 }

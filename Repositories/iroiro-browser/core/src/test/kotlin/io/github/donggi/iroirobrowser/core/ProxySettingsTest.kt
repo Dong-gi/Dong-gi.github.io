@@ -156,4 +156,25 @@ class ProxySettingsTest {
         val off = on.copy(enabled = false)
         assertTrue(off.sameRoute(off.copy(host = "proxy2.example", password = "q", bypass = off.bypass.copy(cidrs = emptyList()))))
     }
+
+    @Test
+    fun 호스트_이름은_TLS_의_SNI_로_쓸_수_있는_꼴만() {
+        // 중계는 원격에 붙을 때 이 이름으로 SNI 를 짓는다 — SNIHostName 이 받지 않는 꼴(밑줄·앞뒤 하이픈·빈 마디·63자 넘는 마디)을 통과시키면
+        // 연결마다 IllegalArgumentException 이 났다(뜰 때마다 앱이 죽었다).
+        for (bad in listOf("my_proxy.example.com", "-bad.example.com", "bad-.example.com", "proxy..example.com", "a".repeat(64) + ".com", "proxy.example.com?x", ".")) {
+            assertNotNull(ProxySettings.checkHost(bad), bad)
+            // 끝의 점을 뗀 이름을 SNIHostName 이 정말 받지 않는가 — 판정이 그것과 어긋나지 않게.
+            if (bad != ".") assertFailsWith<IllegalArgumentException>(bad) { javax.net.ssl.SNIHostName(ProxySettings.connectHost(bad)) }
+        }
+        for (good in listOf("proxy.example.com", "proxy.example.com.", "a-b.example.com", "프록시.example.com", "proxy", "p1.example.com")) {
+            assertNull(ProxySettings.checkHost(good), good)
+            javax.net.ssl.SNIHostName(ProxySettings.connectHost(good)) // 던지지 않는다
+        }
+        // IP 글자는 SNI 를 쓰지 않는다 — 그대로 통과.
+        assertNull(ProxySettings.checkHost("10.0.0.5"))
+        assertNull(ProxySettings.checkHost("::1"))
+        // 붙을 때는 끝의 점 하나를 뗀다.
+        assertEquals("proxy.example.com", ProxySettings.connectHost(" proxy.example.com. "))
+        assertEquals("proxy.example.com", ProxySettings.connectHost("proxy.example.com"))
+    }
 }

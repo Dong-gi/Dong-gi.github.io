@@ -56,4 +56,22 @@ class MseSegmentsTest {
         assertEquals(0, MseSegments.initLength("audio/aac", ByteArray(64)))
         assertEquals(0, MseSegments.initLength("video/mp4", ByteArray(4)))
     }
+
+    @Test
+    fun largesize_가_넘쳐도_끝난다() {
+        // [16 'ftyp'][size32 = 1 'free' largesize = 0x7FFFFFFFFFFFFFF0] — p + size 가 Long 에서 넘쳐 p 가 뒤로 가고 고리가 끝나지 않았다
+        // (가로채기를 건 쪽이 덩이 하나로 앱의 일꾼을 멈췄다).
+        val d = ByteArray(32)
+        d[3] = 16
+        "ftyp".toByteArray(Charsets.ISO_8859_1).copyInto(d, 4)
+        d[19] = 1
+        "free".toByteArray(Charsets.ISO_8859_1).copyInto(d, 20)
+        d[24] = 0x7F
+        for (i in 25..30) d[i] = 0xFF.toByte()
+        d[31] = 0xF0.toByte()
+        assertEquals(0, MseSegments.initLength("video/mp4", d))
+        // 초기 조각(moov)이 앞에 있으면 거기까지가 초기 조각이다.
+        "moov".toByteArray(Charsets.ISO_8859_1).copyInto(d, 4)
+        assertEquals(32, MseSegments.initLength("video/mp4", d))
+    }
 }

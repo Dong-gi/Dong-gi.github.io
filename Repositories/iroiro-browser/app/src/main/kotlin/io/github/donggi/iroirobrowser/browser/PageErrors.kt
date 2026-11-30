@@ -112,6 +112,8 @@ object PageErrors {
         marker == "upstream-auth" -> Reason.PROXY_AUTH
         marker == "upstream-unreachable" || marker == "upstream-closed" -> Reason.PROXY_UNREACHABLE
         marker.startsWith("upstream-status-") -> Reason.PROXY_REFUSED
+        // 원격 프록시가 시간 안에 답하지 않았다(중계의 `upstream-timeout`) — Squid 의 시간 초과 쪽과 같은 까닭으로.
+        marker == "upstream-timeout" -> Reason.TIMEOUT
         else -> null
     }
 

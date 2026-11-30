@@ -141,7 +141,13 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
                 val s = reader.queue.removeFirst()
                 val t = (s.timeUs - reader.baseUs).coerceAtLeast(0)
                 info.set(0, s.data.size, t, if (s.flags and C.BUFFER_FLAG_KEY_FRAME != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-                muxer.writeSampleData(reader.muxTrack, ByteBuffer.wrap(s.data), info)
+                try {
+                    muxer.writeSampleData(reader.muxTrack, ByteBuffer.wrap(s.data), info)
+                } catch (e: RuntimeException) {
+                    // IllegalStateException(그릇이 그 표본을 받지 않는다 — 시각이 뒤로 갔다 등)·IllegalArgumentException. 잡지 않으면 따로 된
+                    // 파일로 남기는 길(Failure)을 타지 못하고 받은 것이 지워진다.
+                    throw Failure("파일에 담지 못했습니다")
+                }
                 lastUs = maxOf(lastUs, t)
                 if (++written % 200 == 0) onSample(written)
                 if (reader.encrypted) throw Encrypted()
@@ -214,6 +220,9 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
                 // 끝이 잘린 덩이(가로채기를 멈춘 자리·끊긴 조각) — 거기까지만 쓴다.
                 Extractor.RESULT_END_OF_INPUT
             } catch (e: androidx.media3.common.ParserException) {
+                throw Unsupported("그릇을 읽지 못했습니다(${source.runs[runIndex].container})")
+            } catch (e: RuntimeException) {
+                // 추출기가 깨진 입력에 던지는 런타임 예외 — 위와 같은 실패로(받은 것을 따로 된 파일로 남기는 길을 타게).
                 throw Unsupported("그릇을 읽지 못했습니다(${source.runs[runIndex].container})")
             }
             when (result) {

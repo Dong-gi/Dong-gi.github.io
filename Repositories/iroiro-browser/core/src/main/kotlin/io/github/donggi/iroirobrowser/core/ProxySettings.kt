@@ -66,7 +66,27 @@ class ProxySettings(
                 "://" in h || '/' in h -> "주소가 아니라 호스트 이름만 넣어 주세요(예: proxy.example.com)"
                 h.any { it.isWhitespace() } -> "빈칸이 들어 있습니다"
                 ':' in h && !IpLiterals.isIpv6(h.trim('[', ']')) -> "포트는 아래 칸에 따로 넣어 주세요"
+                !usableName(h) -> "호스트 이름은 영문·숫자·하이픈과 점으로 적어 주세요(밑줄은 쓸 수 없습니다)"
                 else -> null
+            }
+        }
+
+        /** 붙을 때 쓰는 호스트 — 앞뒤 빈칸과 끝의 점 하나(FQDN 꼴 `proxy.example.com.`)를 뗀다. 끝 점이 남으면 TLS 의 SNI 로 쓸 수 없다. */
+        fun connectHost(host: String): String = host.trim().removeSuffix(".")
+
+        /**
+         * TLS 의 SNI 로 쓸 수 있는 이름인가 — 중계가 원격에 붙을 때 `SNIHostName` 이 받지 않는 꼴(밑줄 같은 글자·앞뒤 하이픈·빈 마디·63자 넘는
+         * 마디)이면 연결마다 실패한다. `SNIHostName` 과 같은 판정(`IDN.toASCII` 의 STD3 규칙)을 쓴다. IP 글자는 SNI 를 쓰지 않으므로 통과하고,
+         * 끝의 점 하나는 붙는 쪽이 뗀다([connectHost]).
+         */
+        private fun usableName(host: String): Boolean {
+            val h = connectHost(host)
+            if (h.isEmpty()) return false
+            if (':' in h || IpLiterals.isIpv4(h)) return true
+            return try {
+                IDN.toASCII(h, IDN.USE_STD3_ASCII_RULES).isNotEmpty()
+            } catch (e: IllegalArgumentException) {
+                false
             }
         }
 

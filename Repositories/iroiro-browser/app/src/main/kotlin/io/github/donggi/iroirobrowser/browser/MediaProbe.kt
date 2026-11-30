@@ -3,6 +3,8 @@ package io.github.donggi.iroirobrowser.browser
 import android.os.Handler
 import android.os.Looper
 import io.github.donggi.iroirobrowser.core.Streams
+import io.github.donggi.iroirobrowser.core.adblock.Domains
+import io.github.donggi.iroirobrowser.core.adblock.Request
 import io.github.donggi.iroirobrowser.core.media.HlsPlaylist
 import io.github.donggi.iroirobrowser.download.HopHeaders
 import io.github.donggi.iroirobrowser.net.HttpFetcher
@@ -41,7 +43,14 @@ class MediaProbe(private val network: NetworkPath) {
 
     /** HLS 재생목록을 읽는다 — 읽지 못하면 null. 넘겨주기를 따랐으면 상대 주소는 마지막 주소에 대어 푼다(재생기도 그렇게 푼다). [page] 는 [size] 와 같다. */
     fun playlist(url: String, userAgent: String, page: String?, done: (HlsPlaylist?) -> Unit) = submit(done, null) {
-        fetcher().get(url, headersFor = { u -> HopHeaders.fromPage(userAgent, page, u) }, onSetCookie = HopHeaders.storeCookies).use { r ->
+        // 이 읽기는 사용자가 고른 것이 아니다 — 쪽이 `.m3u8` 주소를 요청하기만 하면 저절로 돈다. 그래서 쪽과 다른 사이트의 주소에는(넘겨주기의
+        // 홉마다) 쿠키를 싣지도, 답의 쿠키를 저장하지도 않는다([cookiesFor]) — 싣는다면 쪽 하나가 사용자의 로그인 쿠키(SameSite 와 상관없이)를 실은
+        // GET 을 아무 사이트에나 보내게 할 수 있다. 쿠키가 있어야 읽히는 다른 사이트의 재생목록은 '모름' 이 된다(받기를 고르면 그때 쿠키와 함께 읽는다).
+        fetcher().get(
+            url,
+            headersFor = { u -> HopHeaders.fromPage(userAgent, page, u, cookies = cookiesFor(page, u)) },
+            onSetCookie = { u, values -> if (cookiesFor(page, u)) HopHeaders.storeCookies(u, values) },
+        ).use { r ->
             if (r.code != 200) return@use null
             // 상한을 넘으면 재생목록이 아니다 — 모름.
             val bytes = try {
@@ -80,10 +89,31 @@ class MediaProbe(private val network: NetworkPath) {
     /** 부를 때마다 지금 길로 — 길이 아직 없으면 [HttpFetcher.get] 이 연결을 열지 않고 [HttpFetcher.NoRoute](모름). */
     private fun fetcher(): HttpFetcher = HttpFetcher(network.httpRoute(), connectTimeoutMs = TIMEOUT_MS, readTimeoutMs = TIMEOUT_MS)
 
-    private companion object {
-        const val TIMEOUT_MS = 10_000
-        const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
-        val RANGE_FIRST_BYTE = mapOf("Range" to "bytes=0-0")
-        val RANGE_TOTAL = Regex("""bytes\s+\d+-\d+/(\d+)""")
+    companion object {
+        /**
+         * 저절로 도는 미리 읽기가 홉 [hop] 에 쿠키를 싣고 받아도 되는가 — 그 미디어를 찾은 쪽 [page] 와 **호스트가 같거나 한쪽이 다른 쪽의 하위
+         * 이름**일 때만(둘 다 http·https). 등록 도메인 어림(`Domains.registrable`)은 쓰지 않는다 — 목록에 없는 접미사(`co.il`·블로그 호스팅)에서는
+         * 남의 사이트가 같은 사이트가 된다. 쪽을 모르면 싣지 않는다. 홉의 주소는 [HttpFetcher] 가 먼저 걸렀다(사용자 정보·역슬래시 없음).
+         */
+        internal fun cookiesFor(page: String?, hop: String): Boolean {
+            if (page == null || !isHttp(page) || !isHttp(hop)) return false
+            val pageHost = Request.hostOf(page)
+            val hopHost = Request.hostOf(hop)
+            if (pageHost.isEmpty() || hopHost.isEmpty()) return false
+            if (pageHost == hopHost) return true
+            // IP 글자는 같을 때만 — 이름의 꼬리 견주기를 숫자에 쓰지 않는다.
+            if (ipLike(pageHost) || ipLike(hopHost)) return false
+            return Domains.isSameOrSubdomain(hopHost, pageHost) || Domains.isSameOrSubdomain(pageHost, hopHost)
+        }
+
+        private fun isHttp(url: String): Boolean = url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)
+
+        /** IP 글자로 읽힐 수 있는 호스트 — 대괄호(IPv6)이거나 마지막 마디가 숫자로 시작한다(최상위 도메인은 숫자로 시작하지 않는다). */
+        private fun ipLike(host: String): Boolean = host.startsWith("[") || host.substringAfterLast('.').firstOrNull()?.isDigit() != false
+
+        private const val TIMEOUT_MS = 10_000
+        private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
+        private val RANGE_FIRST_BYTE = mapOf("Range" to "bytes=0-0")
+        private val RANGE_TOTAL = Regex("""bytes\s+\d+-\d+/(\d+)""")
     }
 }

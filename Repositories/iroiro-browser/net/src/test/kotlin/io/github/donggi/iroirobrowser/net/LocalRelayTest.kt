@@ -226,6 +226,69 @@ class LocalRelayTest {
     }
 
     @Test
+    fun 원격에_붙다_런타임_예외가_나도_502_로_끝낸다() {
+        // TLS 를 여는 길은 IOException 만 던지지 않는다 — 이름이 SNI 로 쓸 수 없는 꼴이면 `SNIHostName` 이 IllegalArgumentException 을 던진다.
+        // 일꾼 밖으로 나가면 안드로이드는 앱을 죽인다. 여기서는 TLS 공장이 던지게 꾸민다.
+        val up = keep(FakeUpstream())
+        val throwing = object : javax.net.ssl.SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = emptyArray()
+            override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+            override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket = throw IllegalArgumentException("시험")
+            override fun createSocket(host: String?, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress?, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                throw UnsupportedOperationException()
+        }
+        val events = Events()
+        val relay = keep(LocalRelay(UpstreamProxy(true, "127.0.0.1", up.port, "up-user", "up-pass"), throwing, null, listener = events)).start()
+        val s = connect(relay)
+        s.send("CONNECT example.test:443 HTTP/1.1\r\n" + auth(relay) + "\r\n")
+        val reply = s.head()
+        assertEquals(502, reply.status)
+        assertEquals("upstream-unreachable", reply.header(LocalRelay.MARKER))
+        // 중계는 그대로 산다 — 다음 손님도 답을 받는다.
+        val next = connect(relay)
+        next.send("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n" + auth(relay) + "\r\n")
+        assertEquals("upstream-unreachable", next.head().header(LocalRelay.MARKER))
+    }
+
+    @Test
+    fun 일꾼에서_뜻밖의_예외가_나면_그_손님만_502_로_끝낸다() {
+        val up = keep(FakeUpstream())
+        val relay = relayTo(
+            up.port,
+            listener = object : LocalRelay.Listener {
+                override fun onUpstream(event: LocalRelay.UpstreamEvent) = throw IllegalStateException("시험 — 듣개가 던짐")
+            },
+        )
+        val s = connect(relay)
+        s.send("CONNECT example.test:443 HTTP/1.1\r\n" + auth(relay) + "\r\n")
+        val reply = s.head()
+        assertEquals(502, reply.status)
+        assertEquals("relay-error", reply.header(LocalRelay.MARKER))
+    }
+
+    @Test
+    fun 원격이_시간_안에_답하지_않으면_말없이_끊지_않고_502() {
+        // 문을 열지 않는다 — 가짜 원격은 5초 뒤에야 답한다. 중계는 300ms 만 기다린다.
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val up = keep(FakeUpstream(replyGate = gate))
+        val relay = keep(LocalRelay(UpstreamProxy(false, "127.0.0.1", up.port, "up-user", "up-pass"), null, null, headTimeoutMs = 300)).start()
+        val tunnel = connect(relay)
+        tunnel.send("CONNECT example.test:443 HTTP/1.1\r\n" + auth(relay) + "\r\n")
+        val reply = tunnel.head()
+        assertEquals(502, reply.status)
+        assertEquals("upstream-timeout", reply.header(LocalRelay.MARKER))
+        val get = connect(relay)
+        get.send("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n" + auth(relay) + "\r\n")
+        val forwarded = get.head()
+        assertEquals(502, forwarded.status)
+        assertEquals("upstream-timeout", forwarded.header(LocalRelay.MARKER))
+        gate.countDown()
+    }
+
+    @Test
     fun 머리가_너무_크면_431() {
         val up = keep(FakeUpstream())
         val relay = relayTo(up.port)

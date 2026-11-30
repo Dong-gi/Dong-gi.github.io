@@ -35,7 +35,8 @@ object MseSegments {
                 for (k in 8 until 16) size = (size shl 8) or u8(d, p + k).toLong()
             }
             if (size < 8) break
-            if (p + size > d.size) {
+            // 넘침 없이 견준다 — largesize 가 Long 의 끝에 가까우면 p + size 가 음수가 되어 p 가 뒤로 가고 고리가 끝나지 않았다.
+            if (size > d.size - p) {
                 // 덩이가 상자 중간에서 끝났다 — 초기 조각이 덩이 끝까지 이어진다고 본다.
                 p = d.size
                 break

@@ -287,10 +287,12 @@ class SettingsActivity : Activity() {
             next.sameRoute(old) && next.exitCheckUrl == old.exitCheckUrl -> R.string.settings_unchanged
             else -> R.string.settings_saved_checking
         }
-        app.network.update(next) {
+        val saved = app.network.update(next) {
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
             finish()
         }
+        // 비밀번호를 기기 키로 잠그지 못했다(키 저장소의 실패) — 아무것도 바꾸지 않았다. 화면은 그대로 둔다(다시 해 볼 수 있게).
+        if (!saved) Toast.makeText(this, R.string.settings_not_saved, Toast.LENGTH_LONG).show()
     }
 
     private fun confirmClearHistory() {

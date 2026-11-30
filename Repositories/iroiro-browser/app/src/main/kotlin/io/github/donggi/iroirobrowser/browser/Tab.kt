@@ -20,6 +20,15 @@ class Tab(val id: Long, var webView: WebView?) {
     /** 지금 화면에 있는 쪽의 주소(탐색이 커밋된 것). 내려받기로 끝난 탐색은 커밋되지 않는다 — 그때 주소창을 이것으로 되돌린다. */
     var committedUrl: String = ""
 
+    /** 커밋 없이 끝난 주 문서 탐색의 주소(204·멈춤·다른 앱에 넘긴 고리·인증서 오류의 취소) — 그 주소의 '다 열었다' 는 화면의 쪽이 아니다. */
+    var abortedUrl: String? = null
+
+    /** 그 커밋 없이 끝난 탐색의 처음 주소(넘겨주기 전) — 주소창에 남은 것이 이 주소면 그 탐색의 것이다. */
+    var abortedFrom: String? = null
+
+    /** 지금 주 문서 탐색이 넘겨받은 주소 — 그 홉의 인증서 오류가 주 문서의 것인지 가린다(`onSslError`). 새 탐색이 시작하면 지운다. */
+    var redirectUrl: String? = null
+
     /** 이 탭이 마지막으로 청한 주 문서의 주소 — 넘겨주기를 따라간 것. 인증서 오류가 주 문서의 것인지 가린다(`onSslError`). */
     var mainUrl: String = ""
     var progress: Int = 100

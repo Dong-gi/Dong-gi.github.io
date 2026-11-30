@@ -417,7 +417,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         pageUrl: String?,
         pageTitle: String? = null,
     ): Item {
-        renewable(pageUrl, hls = false, dash = false, listOf(url))?.let { old ->
+        renewable(pageUrl, hls = false, dash = false, listOf(url), fileName)?.let { old ->
             return renew(old, url, userAgent, pageTitle) {}
         }
         return start(Item(ids.incrementAndGet(), Kind.FILE, url, fileName, mimeType, userAgent, null, pageUrl = pageUrl, pageTitle = pageTitle))
@@ -486,7 +486,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
      * 링크 갱신할 멈춘 항목 — 같은 페이지([LinkRenewal.samePage])에서 고른 같은 종류이고, 줄기마다 같은 자원([LinkRenewal.sameTracks] — 질의만
      * 다른 서명된 주소)인 것 가운데 가장 최근 것. 줄기는 보통 파일이면 그 주소, HLS 면 재생목록(영상·소리), DASH 면 줄기의 첫 조각.
      */
-    private fun renewable(pageUrl: String?, hls: Boolean, dash: Boolean, urls: List<String>): Item? {
+    private fun renewable(pageUrl: String?, hls: Boolean, dash: Boolean, urls: List<String>, fileName: String? = null): Item? {
         if (pageUrl == null) return null
         return items.firstOrNull { old ->
             old.status == Status.PAUSED && LinkRenewal.samePage(old.pageUrl, pageUrl) && when {
@@ -494,7 +494,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                     LinkRenewal.sameTracks(old.tracks.map { it.playlistUrl!! }, urls)
                 dash -> old.kind == Kind.MEDIA && old.tracks.all { it.plan != null } &&
                     LinkRenewal.sameTracks(old.tracks.map { it.plan?.firstOrNull()?.url.orEmpty() }, urls)
-                else -> old.kind == Kind.FILE && LinkRenewal.sameTracks(listOf(old.url), urls)
+                // 보통 파일은 이름도 같아야 한다 — 질의로 파일을 가르는 사이트(`download.php?no=0`·`?no=1`)에서는 경로가 같아도 다른 파일이다.
+                else -> old.kind == Kind.FILE && old.fileName == fileName && LinkRenewal.sameTracks(listOf(old.url), urls)
             }
         }
     }
@@ -853,8 +854,10 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 finish(item, Status.FAILED, NetErrors.describe(e))
             }
             else -> {
+                // 뜻밖의 예외(IOException 밖 — MediaStore 의 IllegalStateException 등) — 그 글(영어·경로가 들 수 있다)을 그대로 보이지 않는다.
+                debug("download failed ${e.javaClass.simpleName}")
                 cleanup(item)
-                finish(item, Status.FAILED, e.message ?: e.javaClass.simpleName)
+                finish(item, Status.FAILED, NOT_RECEIVED)
             }
         }
     }
@@ -954,10 +957,11 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         }
         fetcher().get(item.url, headersFor = { u -> HopHeaders.fromPage(item.userAgent, item.refererSource, u, extra) }, onSetCookie = HopHeaders.storeCookies).use { r ->
             val range = if (r.code == 206) ContentRange.parse(r.header("Content-Range")) else null
+            val partial = if (r.code == 206) partialStep(resumeAt, range?.start, item.total, range?.total) else null
             val append = when {
-                resumeAt > 0 && r.code == 206 && range?.start == resumeAt -> true
-                r.code == 206 && range != null && range.start != 0L -> {
-                    // 묻지 않은 자리부터 왔다 — 다음 시도는 처음부터.
+                partial == Partial.APPEND -> true
+                partial == Partial.MISMATCH -> {
+                    // 묻지 않은 자리부터 왔거나, 이어받으려는데 어느 자리인지 모른다 — 다음 시도는 범위 없이 처음부터.
                     item.received = 0
                     throw IOException("범위가 맞지 않습니다")
                 }
@@ -1705,10 +1709,14 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         item.finishing = finishingOf(job.sources.map { it.type == C.TRACK_TYPE_AUDIO })
         item.merging = true
         changed(item)
+        // 원본 폴더를 지워도 되는가 — 담았거나(따로 된 파일로 남긴 것 포함) DRM 이라 받을 수 없을 때만.
+        var settled = false
         try {
             remuxInto(item, job.sources)
             debug("download remuxed ${item.savedName} bytes=${item.received}")
+            settled = true
         } catch (e: Remux.Encrypted) {
+            settled = true
             throw Refused(HLS_DRM)
         } catch (e: Remux.Failure) {
             if (job.fallback.isEmpty()) throw Refused(e.message ?: "담지 못했습니다")
@@ -1722,9 +1730,12 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             item.received = job.fallback.sumOf { it.file.length() }
             item.note = app.getString(R.string.download_merge_failed, e.message ?: "")
             debug("download remux-failed ${e.message}")
+            settled = true
         } finally {
             item.merging = false
-            job.cleanup?.deleteRecursively()
+            // 실패했으면(저장 공간이 찼다 등) 받은 원본을 지우지 않는다 — 다시 저장할 길이 그것뿐이다. 다음에 앱이 뜰 때 '남은 것' 으로 묻는다.
+            // 사용자가 그만둔 것은 지운다.
+            if (settled || item.cancelled) job.cleanup?.deleteRecursively()
         }
     }
 
@@ -1824,6 +1835,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         is SiteHttpException -> e.code == 408 || e.code == 429 || e.code >= 500
         is SiteException -> false
         is Streams.TooLarge -> false
+        // 받지 않는 꼴의 주소(넘겨주기의 Location) — 다시 해도 같다.
+        is HttpFetcher.UnsafeUrl -> false
         else -> true
     }
 
@@ -1873,7 +1886,9 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 main.post(then)
             } catch (e: IOException) {
                 abort(Status.FAILED, SAVE_FAILED)
-            } catch (e: SecurityException) {
+            } catch (e: RuntimeException) {
+                // SecurityException 만이 아니다 — MediaStore 는 IllegalStateException·IllegalArgumentException 도 던진다(같은 이름이 너무
+                // 많다·저장소가 없다). 이 일꾼 밖으로 나가면 앱이 죽는다.
                 abort(Status.FAILED, SAVE_FAILED)
             }
         }
@@ -1888,6 +1903,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 publish(item, u)
                 finish(item, Status.DONE, null)
             } catch (e: IOException) {
+                abort(Status.FAILED, SAVE_FAILED)
+            } catch (e: RuntimeException) {
                 abort(Status.FAILED, SAVE_FAILED)
             }
         }
@@ -2131,6 +2148,9 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
      */
     private class Patience(val attempts: Int, val backoffMs: LongArray, val connectMs: Int, val readMs: Int)
 
+    /** 206 의 몸을 어떻게 쓸지([partialStep]). */
+    internal enum class Partial { APPEND, MISMATCH, WHOLE }
+
     /** `Content-Range: bytes 100-199/1000`. */
     private class ContentRange(val start: Long, val total: Long?) {
         companion object {
@@ -2221,6 +2241,20 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 runCatching { ContentUris.parseId(Uri.parse(uri)) }.getOrNull()?.takeIf { it >= 0 }?.let { add(it) }
             }
         }
+        /**
+         * 206 의 몸을 어떻게 쓸지 — [resumeAt] 은 `Range` 로 물은 자리(묻지 않았으면 0), [rangeStart] 는 답의 `Content-Range` 의 시작(읽지
+         * 못했으면 null). 물은 자리에서 왔으면 잇고(APPEND), 0 에서 왔거나 묻지 않았는데 자리를 모르면 통째로 온 것(WHOLE). **이어받으려는데
+         * 자리를 모르면 MISMATCH** — 통째로 읽으면 뒷부분만 든 파일을 '다 받음' 으로 저장한다(`Content-Range: bytes=…` 처럼 틀린 꼴·머리 없음).
+         */
+        internal fun partialStep(resumeAt: Long, rangeStart: Long?, knownTotal: Long = -1, rangeTotal: Long? = null): Partial = when {
+            // 물은 자리에서 왔어도 전체 길이([rangeTotal])가 앞서 안 것([knownTotal])과 다르면 다른 파일이다 — 잇지 않고 처음부터 받는다.
+            resumeAt > 0 && rangeStart == resumeAt ->
+                if (knownTotal > 0 && rangeTotal != null && rangeTotal != knownTotal) Partial.MISMATCH else Partial.APPEND
+            rangeStart == null -> if (resumeAt > 0) Partial.MISMATCH else Partial.WHOLE
+            rangeStart != 0L -> Partial.MISMATCH
+            else -> Partial.WHOLE
+        }
+
         const val NOT_A_PLAYLIST = "재생목록이 아닙니다"
         const val NOT_A_MANIFEST = "DASH 목록이 아닙니다"
         const val HLS_LIVE = "실시간 방송은 받지 않습니다"

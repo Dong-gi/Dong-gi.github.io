@@ -77,6 +77,11 @@ class LocalRelay(
     /** 받은 때부터 계정이 실린 머리가 다 오기까지의 시간([AUTH_TIMEOUT_MS]). 시험이 짧게 준다. */
     private val authTimeoutMs: Int = AUTH_TIMEOUT_MS,
     /**
+     * 원격의 답(CONNECT 의 답·응답 머리)과 TLS 악수, 계정을 확인한 뒤 손님의 머리를 기다리는 시간([HEAD_TIMEOUT_MS]). 원격이 이 안에 답하지
+     * 않으면 말없이 끊지 않고 502 `upstream-timeout` 으로 답한다. 시험이 짧게 준다.
+     */
+    private val headTimeoutMs: Int = HEAD_TIMEOUT_MS,
+    /**
      * 중계가 스스로 만든 오류 응답(400 이상, 407 은 빼고)의 몸 — HTML 글. 받는 것은 상태 번호와 까닭([MARKER] 의 값). null 이면 몸 없이.
      * 중계의 스레드에서 불린다.
      */
@@ -257,7 +262,7 @@ class LocalRelay(
                     return
                 }
                 slot = true
-                client.soTimeout = HEAD_TIMEOUT_MS
+                client.soTimeout = headTimeoutMs
                 if (isWarmup(method, target)) {
                     log("relay warm-up")
                     respond(output, 204, "warm-up")
@@ -282,6 +287,11 @@ class LocalRelay(
         } catch (e: IOException) {
             // 손님이 떠났다(또는 계정을 보이지 않은 채 시간을 넘겼거나 내보내졌다). 할 일이 없다.
             log("relay client gone (${e.javaClass.simpleName})")
+        } catch (e: RuntimeException) {
+            // 뜻밖의 예외 — 이 일꾼 밖으로 내보내면 **앱이 함께 죽는다**(안드로이드는 어느 스레드에서든 잡히지 않은 예외로 프로세스를 죽인다).
+            // 이 손님만 502 로 끝낸다.
+            log("relay failed (${e.javaClass.simpleName})")
+            runCatching { respond(client.getOutputStream(), 502, "relay-error") }
         } finally {
             if (slot) slots.release()
             forget(client)
@@ -303,7 +313,15 @@ class LocalRelay(
                     "Proxy-Connection: keep-alive\r\n\r\n").toByteArray(Charsets.ISO_8859_1),
             )
             upOut.flush()
-            val reply = HttpHead.read(up.getInputStream())
+            val reply = try {
+                HttpHead.read(up.getInputStream())
+            } catch (e: SocketTimeoutException) {
+                // 원격이 [headTimeoutMs] 안에 답하지 않았다(느린 목적지에 붙는 중 등) — 말없이 끊지 않고 까닭을 준다.
+                if (closed) return
+                log("relay CONNECT $target → upstream timeout")
+                respond(out, 502, "upstream-timeout")
+                return
+            }
             // 원격이 답하는 사이 중계가 닫혔다 — 터널을 열지 않는다. 연결을 끊는 일은 [closer] 가 따로 하므로 원격의 답이 그보다 먼저 올 수 있다.
             if (closed) return
             if (reply == null) {
@@ -365,7 +383,16 @@ class LocalRelay(
                 // 중계가 닫혔다([close] 가 일꾼을 내렸다) — 넘기지 않고 끝낸다. 던지면 일꾼 스레드가 죽으며 앱이 함께 죽는다([pipe] 와 같다).
                 return
             }
-            val reply = HttpHead.read(up.getInputStream())
+            val reply = try {
+                HttpHead.read(up.getInputStream())
+            } catch (e: SocketTimeoutException) {
+                // 원격이 [headTimeoutMs] 안에 응답 머리를 주지 않았다 — [tunnel] 과 같다.
+                pump.cancel(true)
+                if (closed) return
+                log("relay ${head.startLine.substringBefore(' ')} $target → upstream timeout")
+                respond(out, 502, "upstream-timeout")
+                return
+            }
             if (closed) {
                 // 원격이 답하는 사이 중계가 닫혔다 — 그 답을 손님에게 넘기지 않는다([tunnel] 과 같다).
                 pump.cancel(true)
@@ -408,7 +435,7 @@ class LocalRelay(
         var ssl: SSLSocket? = null
         try {
             raw = connectUpstream(upstream)
-            raw.soTimeout = HEAD_TIMEOUT_MS
+            raw.soTimeout = headTimeoutMs
             if (!upstream.tls) return raw
             val factory = tlsFactory ?: throw IOException("no TLS factory for an https proxy")
             val wrapped = factory.createSocket(raw, upstream.host, upstream.port, true) as SSLSocket
@@ -419,14 +446,16 @@ class LocalRelay(
             params.endpointIdentificationAlgorithm = "HTTPS"
             if (!isIpLiteral(upstream.host)) params.serverNames = listOf(SNIHostName(upstream.host))
             wrapped.sslParameters = params
-            wrapped.soTimeout = HEAD_TIMEOUT_MS
+            wrapped.soTimeout = headTimeoutMs
             wrapped.startHandshake()
             val verifier = hostnameVerifier
             if (verifier != null && !verifier.verify(upstream.host, wrapped.session)) {
                 throw SSLPeerUnverifiedException("proxy name does not match its certificate")
             }
             return wrapped
-        } catch (e: IOException) {
+        } catch (e: Exception) {
+            // IOException 만이 아니다 — 이름이 SNI 로 쓸 수 없는 꼴이면(밑줄·끝의 점 …) `SNIHostName` 이 IllegalArgumentException 을 던지고, TLS
+            // 구현도 런타임 예외를 낼 수 있다. 잡지 않으면 일꾼 밖으로 나가 앱이 죽는다(설정을 고칠 틈도 없이 뜰 때마다).
             for (s in listOfNotNull(ssl, raw)) {
                 closeQuietly(s)
                 open -= s
