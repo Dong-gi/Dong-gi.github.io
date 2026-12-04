@@ -57,15 +57,18 @@ internal object MediaStoreWriter {
         return out
     }
 
-    /** 감춘 항목이 아직 있는가(시스템이 지웠을 수 있다). */
-    fun exists(context: Context, uri: Uri): Boolean = try {
-        context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+    /**
+     * 감춘 항목의 지금 길이(바이트) — 없으면(시스템이 지웠을 수 있다) -1. 이어받는 쪽이 적어 둔 자리와 견준다: 파일이 그보다 짧으면(전원이 나가
+     * 쓰던 것이 디스크에 닿지 못했다) 적어 둔 자리에서 이어 쓸 수 없다 — [openAt] 은 모자란 만큼을 구멍(0)으로 남긴다.
+     */
+    fun length(context: Context, uri: Uri): Long = try {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
     } catch (e: FileNotFoundException) {
-        false
+        -1L
     } catch (e: SecurityException) {
-        false
+        -1L
     } catch (e: IllegalArgumentException) {
-        false
+        -1L
     }
 
     /** 앱 안의 파일을 새 항목으로 옮겨 담고 드러낸다 — 최종 이름을 돌려준다. */
@@ -95,12 +98,13 @@ internal object MediaStoreWriter {
         runCatching { context.contentResolver.delete(uri, null, null) }
     }
 
-    /** 지운다 — 지웠으면 true(이미 없거나 이 앱의 것이 아니면 false). */
+    /**
+     * 지운다 — 지웠으면 true(이미 없거나 이 앱의 것이 아니면 false). 제공자는 SecurityException·IllegalArgumentException 만이 아니라
+     * IllegalStateException·SQLite 의 예외도 건넨다 — 뒷정리 일꾼 밖으로 나가면 앱이 죽으므로 런타임 예외는 모두 '못 지움' 이다.
+     */
     fun deleteCounted(context: Context, uri: Uri): Boolean = try {
         context.contentResolver.delete(uri, null, null) > 0
-    } catch (e: SecurityException) {
-        false
-    } catch (e: IllegalArgumentException) {
+    } catch (e: RuntimeException) {
         false
     }
 
@@ -123,9 +127,9 @@ internal object MediaStoreWriter {
                 }
                 out
             } ?: emptyList()
-        } catch (e: SecurityException) {
-            emptyList()
-        } catch (e: IllegalArgumentException) {
+        } catch (e: RuntimeException) {
+            // SecurityException·IllegalArgumentException 과 그 밖(IllegalStateException·SQLite 의 예외) — 고아 정리의 스레드 밖으로 나가면 앱이
+            // 뜨자마자 죽는다. 읽지 못했으면 아무것도 지우지 않는다.
             emptyList()
         }
     }

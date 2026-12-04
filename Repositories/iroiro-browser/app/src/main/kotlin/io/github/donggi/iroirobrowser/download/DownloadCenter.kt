@@ -157,11 +157,19 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         plan: List<Part>?,
         val mimeType: String?,
         val audio: Boolean,
+        variant: String? = null,
     ) {
         @Volatile var playlistUrl: String? = playlistUrl
             internal set
 
         @Volatile internal var plan: List<Part>? = plan
+
+        /**
+         * 고른 화질의 표지(DASH 는 대역폭·크기·코덱 — [dashVariant], HLS 는 고르는 쪽이 넘긴 것) — 링크 갱신이 **다른 화질**을 이 줄기에 잇지 않게
+         * 한다([sameVariant] — 주소의 경로가 같고 질의로 화질을 가르는 사이트). 모르면 null(옛 항목·마스터 없이 고른 HLS — 그때는 주소만 본다).
+         */
+        @Volatile var variant: String? = variant
+            internal set
 
         @Volatile var parts: Int = 0
         @Volatile var partsDone: Int = 0
@@ -274,6 +282,15 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         @Volatile internal var cancelled = false
         @Volatile internal var pauseRequested = false
 
+        /** 일시 정지를 청한 까닭 — 사용자가 아니면(포그라운드 서비스의 시간 제한 — [PAUSED_BY_TIME_LIMIT]) 그 글, 사용자면 null. */
+        @Volatile internal var pauseReason: String? = null
+
+        /**
+         * 끝났는데(다 받음·멈춤·실패) 아직 알림을 띄우지 못했다 — 서비스가 뜨기 전에 끝난 것(수십 ms 에 끝나는 `data:`·작은 파일)은 그 소식이 듣는 이
+         * 없이 지나간다. 서비스가 뜰 때 이것을 보고 알린다([DownloadService]). 디스크에 두지 않는다(앱이 다시 뜨면 알리지 않는다).
+         */
+        @Volatile internal var unannounced = false
+
         /** 받는 중인(감춘) '내려받기' 항목 — 이어 쓸 곳. */
         @Volatile internal var pendingUri: Uri? = null
         @Volatile internal var etag: String? = null
@@ -281,6 +298,9 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
 
         /** REMUX — 무엇을 담을지(일꾼에서 부른다 — 훑기가 오래 걸릴 수 있다). 디스크에 두지 않는다. */
         @Volatile internal var remux: (() -> RemuxJob)? = null
+
+        /** 그 마무리의 원본 폴더(가로채기·녹화의 세션 폴더) — 줄 서 있다가 그만두면 [remux] 를 부르지 않고 이것만 지운다. 끝나면 비운다. */
+        @Volatile internal var remuxSource: File? = null
 
         /** SET — 계획(단위들). 받는 동안 메모리에 두고, 앱이 다시 뜨면 곁의 파일([DownloadSets])에서 읽는다. downloads.json 에 두지 않는다. */
         @Volatile internal var plan: GalleryPlan? = null
@@ -428,6 +448,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
      * [baseName] 에 확장자는 받으면서 붙인다. [pageUrl]·[pageTitle] 은 [enqueue] 와 같다(같은 화질·같은 소리면 멈춘 항목을 잇는다).
      * [audioOnly] 면 [playlistUrl] 이 소리의 재생목록이다 — fMP4 소리가 `.mp4` 가 아니라 `.m4a` 로 나간다(화질 창의 '소리만').
      * [pageRequests] 는 그것을 고른 탭이 쥔 쪽의 요청 머리 — 잠긴 HLS 의 열쇠를 쪽처럼 받는다([Item.pageRequests], 메모리에만).
+     * [variant] 는 고른 화질의 표지(마스터에서 골랐으면 — 대역폭·해상도) — 멈춘 항목의 것과 다르면 잇지 않고 새로 받는다([Track.variant]).
      */
     fun enqueueHls(
         playlistUrl: String,
@@ -438,15 +459,20 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         pageTitle: String? = null,
         audioOnly: Boolean = false,
         pageRequests: PageRequests? = null,
+        variant: String? = null,
     ): Item {
         val urls = listOfNotNull(playlistUrl, audioUrl)
-        renewable(pageUrl, hls = true, dash = false, urls)?.let { old ->
+        renewable(pageUrl, hls = true, dash = false, urls) { old -> sameVariant(old.tracks.firstOrNull()?.variant, variant) }?.let { old ->
             return renew(old, playlistUrl, userAgent, pageTitle) {
                 old.tracks.forEachIndexed { i, t -> t.playlistUrl = urls[i] }
+                if (variant != null) old.tracks.first().variant = variant
                 old.pageRequests = pageRequests
             }
         }
-        val tracks = listOfNotNull(Track(playlistUrl, null, null, audio = audioOnly), audioUrl?.let { Track(it, null, null, audio = true) })
+        val tracks = listOfNotNull(
+            Track(playlistUrl, null, null, audio = audioOnly, variant = variant),
+            audioUrl?.let { Track(it, null, null, audio = true) },
+        )
         val item = Item(
             ids.incrementAndGet(), Kind.MEDIA, playlistUrl, SafeFileName.clean(baseName), null, userAgent, null, tracks, pageUrl, pageTitle,
         )
@@ -467,9 +493,19 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         require(tracks.isNotEmpty())
         val first = (video ?: audio)!!.segments.firstOrNull()?.url ?: ""
         val plans = tracks.map { it.plan.orEmpty() }
-        renewable(pageUrl, hls = false, dash = true, plans.map { it.firstOrNull()?.url.orEmpty() })
-            ?.takeIf { old -> old.tracks.map { it.plan?.size } == plans.map { it.size } }
-            ?.let { old -> return renew(old, first, userAgent, pageTitle) { old.tracks.forEachIndexed { i, t -> t.plan = plans[i] } } }
+        // 조각 수만이 아니라 화질도 같아야 한다 — 화질이 달라도 조각 수는 같다(같은 영상). 질의로 화질을 가르는 주소면 첫 조각의 경로도 같다.
+        renewable(pageUrl, hls = false, dash = true, plans.map { it.firstOrNull()?.url.orEmpty() }) { old ->
+            old.tracks.map { it.plan?.size } == plans.map { it.size } &&
+                old.tracks.indices.all { sameVariant(old.tracks[it].variant, tracks[it].variant) }
+        }
+            ?.let { old ->
+                return renew(old, first, userAgent, pageTitle) {
+                    old.tracks.forEachIndexed { i, t ->
+                        t.plan = plans[i]
+                        t.variant = tracks[i].variant
+                    }
+                }
+            }
         return start(Item(ids.incrementAndGet(), Kind.MEDIA, first, SafeFileName.clean(baseName), null, userAgent, null, tracks, pageUrl, pageTitle))
     }
 
@@ -479,21 +515,32 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             val length = p.length
             Part(p.url, if (offset != null && length != null) HlsPlaylist.ByteRange(length, offset) else null, null, 0)
         }
-        return Track(null, parts, rep.mimeType ?: if (audio) "audio/mp4" else "video/mp4", audio)
+        val variant = dashVariant(rep.bandwidth, rep.width, rep.height, rep.codecs)
+        return Track(null, parts, rep.mimeType ?: if (audio) "audio/mp4" else "video/mp4", audio, variant)
     }
 
     /**
      * 링크 갱신할 멈춘 항목 — 같은 페이지([LinkRenewal.samePage])에서 고른 같은 종류이고, 줄기마다 같은 자원([LinkRenewal.sameTracks] — 질의만
      * 다른 서명된 주소)인 것 가운데 가장 최근 것. 줄기는 보통 파일이면 그 주소, HLS 면 재생목록(영상·소리), DASH 면 줄기의 첫 조각.
+     * [also] 는 그 밖의 조건(화질의 표지·조각 수) — **고르는 조건 안에서** 본다: 고른 뒤에 거르면, 가장 최근의 멈춘 항목이 다른 화질일 때
+     * 맞는 항목이 있어도 잇지 못한다.
      */
-    private fun renewable(pageUrl: String?, hls: Boolean, dash: Boolean, urls: List<String>, fileName: String? = null): Item? {
+    private fun renewable(
+        pageUrl: String?,
+        hls: Boolean,
+        dash: Boolean,
+        urls: List<String>,
+        fileName: String? = null,
+        also: (Item) -> Boolean = { true },
+    ): Item? {
         if (pageUrl == null) return null
         return items.firstOrNull { old ->
             old.status == Status.PAUSED && LinkRenewal.samePage(old.pageUrl, pageUrl) && when {
+                // [also] 는 종류와 줄기를 본 **뒤에** 부른다 — 멈춘 보통 파일(줄기가 없다)에 줄기를 읽는 조건을 물으면 던진다(메인 스레드).
                 hls -> old.kind == Kind.MEDIA && old.tracks.all { it.playlistUrl != null } &&
-                    LinkRenewal.sameTracks(old.tracks.map { it.playlistUrl!! }, urls)
+                    LinkRenewal.sameTracks(old.tracks.map { it.playlistUrl!! }, urls) && also(old)
                 dash -> old.kind == Kind.MEDIA && old.tracks.all { it.plan != null } &&
-                    LinkRenewal.sameTracks(old.tracks.map { it.plan?.firstOrNull()?.url.orEmpty() }, urls)
+                    LinkRenewal.sameTracks(old.tracks.map { it.plan?.firstOrNull()?.url.orEmpty() }, urls) && also(old)
                 // 보통 파일은 이름도 같아야 한다 — 질의로 파일을 가르는 사이트(`download.php?no=0`·`?no=1`)에서는 경로가 같아도 다른 파일이다.
                 else -> old.kind == Kind.FILE && old.fileName == fileName && LinkRenewal.sameTracks(listOf(old.url), urls)
             }
@@ -515,9 +562,10 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     }
 
     /** 가로채기·녹화를 마무리한다 — [job] 은 일꾼에서 부른다. [baseName] 에 확장자는 담을 그릇을 보고 붙인다. */
-    fun enqueueRemux(baseName: String, job: () -> RemuxJob): Item {
+    fun enqueueRemux(baseName: String, job: () -> RemuxJob, source: File? = null): Item {
         val item = Item(ids.incrementAndGet(), Kind.REMUX, "", SafeFileName.clean(baseName), null, "", null)
         item.remux = job
+        item.remuxSource = source
         return start(item)
     }
 
@@ -605,6 +653,11 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             } catch (e: IOException) {
                 DashInfo.Failed(NetErrors.describe(e))
             } catch (e: DashManifest.Invalid) {
+                DashInfo.Failed(if (e.tooLarge) MANIFEST_TOO_LARGE else NOT_A_MANIFEST)
+            } catch (e: Throwable) {
+                // 해석기가 무엇을 던지든(뜻밖의 값의 런타임 예외, 깊거나 큰 XML 의 StackOverflowError·OutOfMemoryError) 살피기 일꾼 밖으로 내보내지
+                // 않는다 — 나가면 앱이 죽는다([planGallery] 와 같은 그물).
+                debug("dash inspect failed ${e.javaClass.simpleName}")
                 DashInfo.Failed(NOT_A_MANIFEST)
             }
             if (info != null) main.post { if (!job.cancelled) done(info) }
@@ -626,6 +679,10 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             } catch (e: IOException) {
                 HlsInfo.Failed(NetErrors.describe(e))
             } catch (e: HlsPlaylist.Invalid) {
+                HlsInfo.Failed(NOT_A_PLAYLIST)
+            } catch (e: Throwable) {
+                // [inspectDash] 와 같은 그물 — 살피기 일꾼 밖으로 나가면 앱이 죽는다.
+                debug("hls inspect failed ${e.javaClass.simpleName}")
                 HlsInfo.Failed(NOT_A_PLAYLIST)
             }
             if (info != null) main.post { if (!job.cancelled) done(info) }
@@ -672,16 +729,41 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     fun cancel(item: Item) {
         item.cancelled = true
         if (item.status == Status.QUEUED || item.status == Status.PAUSED) {
+            // 멈춘 것은 **이 자리에서** 끝 상태로 둔다 — 뒷정리가 줄 서 있는 사이 '이어받기'([resume])가 되살리면 뒷정리가 받는 중인 파일을 지워
+            // '다 받음' 인데 파일이 없게 된다. 기다리는 것은 받기 일꾼이 곧 집어 스스로 그만둔다([run]).
+            if (item.status == Status.PAUSED) item.status = Status.CANCELLED
+            DownloadService.dismissFinished(app, item.id)
             chores.execute {
                 cleanup(item)
+                discardRemux(item)
                 finish(item, Status.CANCELLED, null)
             }
         }
     }
 
-    /** 일시 정지 — 받은 것은 남긴다(보통 파일·HLS·DASH·갤러리만). */
-    fun pause(item: Item) {
+    /**
+     * 줄 서 있던 마무리([Kind.REMUX])를 그만뒀다 — 담을 원본(가로채기·녹화의 폴더)을 지운다. 담는 중에 그만둔 것은 [runRemux] 가 지운다 — 줄 서
+     * 있던 것은 거기까지 가지 않아 폴더가 남았다(다음에 앱이 뜰 때 '남은 것' 으로 다시 묻는다). 뒷정리 일꾼에서.
+     */
+    private fun discardRemux(item: Item) {
+        // 담을 것을 짓지 않는다 — 그 함수는 세션의 쓰기를 기다리고 가장 긴 덩이를 따로 복사한다(수백 MB 일 수 있고, 공간이 찼으면 던진다).
+        item.remux = null
+        val source = item.remuxSource ?: return
+        item.remuxSource = null
+        try {
+            source.deleteRecursively()
+        } catch (e: RuntimeException) {
+            debug("remux discard failed ${e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * 일시 정지 — 받은 것은 남긴다(보통 파일·HLS·DASH·갤러리만). [reason] 은 사용자가 아닌 까닭으로 멈출 때의 글([PAUSED_BY_TIME_LIMIT]) —
+     * 없으면 '멈췄습니다'.
+     */
+    fun pause(item: Item, reason: String? = null) {
         if (!item.pausable) return
+        item.pauseReason = reason
         item.pauseRequested = true
     }
 
@@ -689,10 +771,14 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     fun resume(item: Item) {
         if (item.status != Status.PAUSED) return
         item.pauseRequested = false
+        item.pauseReason = null
+        item.unannounced = false
         item.cancelled = false
         item.error = null
         item.expired = false
         item.status = Status.QUEUED
+        // '멈춤' 알림을 거둔다 — 그 알림을 띄운 서비스는 이미 내려갔을 수 있다(새로 뜨는 서비스는 그 알림을 모른다).
+        DownloadService.dismissFinished(app, item.id)
         changed(item)
         saveSoon()
         DownloadService.ensureRunning(app)
@@ -703,6 +789,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     fun remove(item: Item) {
         if (item.isActive) return
         items.remove(item)
+        DownloadService.dismissFinished(app, item.id)
         if (item.status == Status.PAUSED) chores.execute { cleanup(item) }
         if (item.kind == Kind.SET) chores.execute { sets.forget(item.id) }
         changed(null)
@@ -717,6 +804,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     fun deleteSetFiles(item: Item, done: (Int) -> Unit) {
         if (item.isActive || item.kind != Kind.SET) return
         items.remove(item)
+        DownloadService.dismissFinished(app, item.id)
         changed(null)
         saveSoon()
         chores.execute {
@@ -739,6 +827,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         if (item.isActive) return
         val uri = item.savedUri
         items.remove(item)
+        DownloadService.dismissFinished(app, item.id)
         changed(null)
         saveSoon()
         chores.execute {
@@ -750,7 +839,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
 
     /** 실패·취소한 것을 처음부터 다시. */
     fun retry(item: Item): Item? {
-        if (item.isActive || item.kind == Kind.PUSHED || item.kind == Kind.REMUX) return null
+        if (item.isActive || item.kind == Kind.PUSHED || item.kind == Kind.REMUX || item.status == Status.DONE) return null
         if (item.status == Status.PAUSED) {
             resume(item)
             return item
@@ -758,7 +847,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         // 갤러리를 처음부터 다시 받으면 받은 파일이 겹친다(' (1)' 사본) — 원래 페이지에서 다시 받는다(그때 한 번 묻는다).
         if (item.kind == Kind.SET) return null
         items.remove(item)
-        val tracks = item.tracks.map { Track(it.playlistUrl, it.plan, it.mimeType, it.audio) }
+        DownloadService.dismissFinished(app, item.id)
+        val tracks = item.tracks.map { Track(it.playlistUrl, it.plan, it.mimeType, it.audio, it.variant) }
         val fresh = Item(
             ids.incrementAndGet(), item.kind, item.url, item.fileName, item.mimeType, item.userAgent, item.referer, tracks, item.pageUrl, item.pageTitle,
         )
@@ -796,7 +886,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             return
         }
         if (item.pauseRequested) {
-            finish(item, Status.PAUSED, PAUSED_BY_USER)
+            finish(item, Status.PAUSED, item.pauseReason ?: PAUSED_BY_USER)
             return
         }
         item.status = Status.RUNNING
@@ -829,12 +919,19 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 cleanup(item)
                 finish(item, Status.CANCELLED, null)
             }
-            item.pauseRequested -> finish(item, Status.PAUSED, PAUSED_BY_USER)
+            item.pauseRequested -> finish(item, Status.PAUSED, item.pauseReason ?: PAUSED_BY_USER)
             item.kind == Kind.SET -> failSet(item, e)
             e is HttpStatus && !e.byProxy && e.code in EXPIRED_CODES && item.pausable -> {
                 item.expired = true
                 val text = if (item.kind == Kind.MEDIA) R.string.download_expired_media else R.string.download_expired_file
                 finish(item, Status.PAUSED, app.getString(text, e.code))
+            }
+            // **조각을 이미 받은** 미디어인데 다시 읽은 재생목록이 재생목록이 아니거나(만료된 주소는 403 만이 아니라 200 의 웹 페이지로도 답한다)
+            // 열쇠를 받지 못했거나 조각이 풀리지 않는다 — 처음에는 되던 것이다. 받은 조각을 지우지 않고 만료처럼 멈춘다(원래 페이지에서 같은
+            // 것을 다시 고르면 링크 갱신으로 잇는다). 받은 것이 없으면 아래에서 지우고 실패로 끝낸다.
+            item.partsDone > 0 && (e is HlsPlaylist.Invalid || (e is Refused && e.keepParts)) -> {
+                item.expired = true
+                finish(item, Status.PAUSED, if (e is Refused) e.message else NOT_A_PLAYLIST)
             }
             e is Refused -> {
                 cleanup(item)
@@ -856,8 +953,14 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             else -> {
                 // 뜻밖의 예외(IOException 밖 — MediaStore 의 IllegalStateException 등) — 그 글(영어·경로가 들 수 있다)을 그대로 보이지 않는다.
                 debug("download failed ${e.javaClass.simpleName}")
-                cleanup(item)
-                finish(item, Status.FAILED, NOT_RECEIVED)
+                val data = item.url.startsWith("data:", ignoreCase = true)
+                if (!data && (item.kind == Kind.FILE || item.kind == Kind.MEDIA) && (item.received > 0 || item.partsDone > 0)) {
+                    // 받은 것이 있으면 지우지 않고 멈춘다 — 서버가 고른 값 하나에 해석기·플랫폼이 던진 런타임 예외가 받은 것을 모두 버리지 않게.
+                    finish(item, Status.PAUSED, NOT_RECEIVED)
+                } else {
+                    cleanup(item)
+                    finish(item, Status.FAILED, NOT_RECEIVED)
+                }
             }
         }
     }
@@ -912,9 +1015,11 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     /** 끊기면 받은 데서부터 이어 받는다 — 나아감 없이 [RETRIES] 번 실패하면 멈춘다. */
     private fun runFile(item: Item) {
         var failures = 0
+        // 가장 멀리 받은 자리 — '나아감' 은 이것을 넘는 것이다. 앞 시도의 자리와만 견주면, 처음부터 다시 받게 된 뒤(압축해 온 답·길이가 달라진
+        // 답)의 첫 바이트도 나아감이 되어 끊기는 망에서 끝없이 처음부터 받는다.
+        var furthest = item.received
         while (true) {
             if (item.stopRequested) throw Cancelled()
-            val before = item.received
             try {
                 fetchFileOnce(item)
                 item.retrying = 0
@@ -926,7 +1031,10 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             } catch (e: StorageFailure) {
                 throw e
             } catch (e: IOException) {
-                if (item.received > before) failures = 0
+                if (item.received > furthest) {
+                    furthest = item.received
+                    failures = 0
+                }
                 failures++
                 if (!retryable(e) || failures >= RETRIES) throw e
                 item.retrying = failures
@@ -940,22 +1048,26 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     }
 
     private fun fetchFileOnce(item: Item) {
-        val existing = item.pendingUri?.takeIf { MediaStoreWriter.exists(app, it) }
+        // 감춘 항목의 실제 길이 — 없으면(시스템이 지웠다) 처음부터. 적어 둔 자리보다 **짧으면**(전원이 나가 쓰던 것이 디스크에 닿지 못했다) 실제
+        // 길이에서 잇는다 — 적어 둔 자리에서 이으면 그 사이가 0 으로 찬 구멍인 채 '다 받음' 이 된다(길면 [MediaStoreWriter.openAt] 이 자른다).
+        val pending = item.pendingUri
+        val onDisk = if (pending != null) MediaStoreWriter.length(app, pending) else -1L
+        val existing = pending?.takeIf { onDisk >= 0 }
         if (existing == null) {
             item.pendingUri = null
             item.received = 0
+        } else if (onDisk < item.received) {
+            item.received = onDisk
         }
         val resumeAt = if (existing != null) item.received else 0L
-        val extra = if (resumeAt > 0) {
-            buildMap {
-                put("Range", "bytes=$resumeAt-")
-                // 그 사이 파일이 바뀌었으면 서버가 통째로(200) 준다 — 처음부터 다시 쓴다.
-                (item.etag?.takeUnless { it.startsWith("W/") } ?: item.lastModified)?.let { put("If-Range", it) }
-            }
-        } else {
-            emptyMap()
-        }
+        val extra = resumeHeaders(resumeAt, item.etag, item.lastModified)
         fetcher().get(item.url, headersFor = { u -> HopHeaders.fromPage(item.userAgent, item.refererSource, u, extra) }, onSetCookie = HopHeaders.storeCookies).use { r ->
+            if (resumeAt > 0 && r.code in 200..299 && coded(r.header("Content-Encoding"))) {
+                // 압축하지 말라고 청했는데도([resumeHeaders]) 압축해 보냈다 — 그 바이트는 받은 것(푼 바이트)에 이을 수 없고, 청한 탓에 플랫폼이
+                // 풀어 주지도 않는다. 다음 시도는 범위 없이 처음부터(그때는 플랫폼이 스스로 청하고 푼다).
+                item.received = 0
+                throw IOException("범위가 맞지 않습니다")
+            }
             val range = if (r.code == 206) ContentRange.parse(r.header("Content-Range")) else null
             val partial = if (r.code == 206) partialStep(resumeAt, range?.start, item.total, range?.total) else null
             val append = when {
@@ -966,9 +1078,17 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                     throw IOException("범위가 맞지 않습니다")
                 }
                 r.code in 200..299 -> false
-                r.code == 416 && resumeAt > 0 && item.total == resumeAt -> {
-                    publish(item, existing!!)
-                    return
+                r.code == 416 -> when (unsatisfiedStep(resumeAt, item.total, ContentRange.unsatisfiedTotal(r.header("Content-Range")))) {
+                    Unsatisfied.DONE -> {
+                        publish(item, existing!!)
+                        return
+                    }
+                    Unsatisfied.RESTART -> {
+                        // 받은 자리가 서버의 파일 밖이다(파일이 짧아졌다·자리가 어긋났다) — 같은 범위로 다시 물어도 416 이다. 다음 시도는 처음부터.
+                        item.received = 0
+                        throw IOException("범위가 맞지 않습니다")
+                    }
+                    Unsatisfied.FAIL -> throw httpStatus(r)
                 }
                 else -> throw httpStatus(r)
             }
@@ -1034,9 +1154,18 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         val data = DataUrl.parse(item.url) ?: throw Refused("data: 주소를 읽지 못했습니다")
         item.total = data.bytes.size.toLong()
         item.savedMime = item.mimeType ?: data.mimeType
-        val uri = MediaStoreWriter.create(app, item.fileName, item.savedMime ?: data.mimeType)
+        // 만들기·쓰기의 실패는 저장 실패다 — 망의 실패(멈춤 — '연결에 문제가 생겼습니다')로 읽히면 이어받을 때마다 감춘 항목이 하나씩 더 생긴다.
+        val uri = try {
+            MediaStoreWriter.create(app, item.fileName, item.savedMime ?: data.mimeType)
+        } catch (e: IOException) {
+            throw StorageFailure()
+        }
         item.pendingUri = uri
-        openAt(uri, 0).use { it.write(data.bytes) }
+        try {
+            openAt(uri, 0).use { it.write(data.bytes) }
+        } catch (e: IOException) {
+            throw StorageFailure()
+        }
         item.received = data.bytes.size.toLong()
         publish(item, uri)
     }
@@ -1278,8 +1407,12 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 t.bytes = 0
                 t.partSizes.clear()
             }
-            // 이어받기 — 기록한 조각 크기가 받은 조각 수보다 많으면(앞 시도가 다 적지 못했다) 자른다.
-            synchronized(t.partSizes) { while (t.partSizes.size > t.partsDone) t.partSizes.removeAt(t.partSizes.size - 1) }
+            // 이어받기 — 기록한 조각 크기가 받은 조각 수보다 많으면(앞 시도가 다 적지 못했다) 자른다. 이어 쓸 자리는 그 크기들의 합이다 — 목록에
+            // 적힌 자리(bytes)는 조각 수와 다른 순간에 읽혔을 수 있고([toJson] 은 받는 중에 읽는다), 그대로 믿으면 조각 하나를 두 번 잇는다.
+            synchronized(t.partSizes) {
+                while (t.partSizes.size > t.partsDone) t.partSizes.removeAt(t.partSizes.size - 1)
+                if (t.partSizes.size == t.partsDone) t.bytes = t.partSizes.sum()
+            }
             t.extension = plans[i].extension
             t.container = plans[i].container
         }
@@ -1289,8 +1422,13 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         if (item.tracks.size == 1) {
             val t = item.tracks[0]
             val plan = plans[0]
-            var uri = item.pendingUri?.takeIf { MediaStoreWriter.exists(app, it) }
+            // 감춘 항목이 없거나(시스템이 지웠다), 적어 둔 자리보다 **짧으면**(전원이 나가 쓰던 것이 디스크에 닿지 못했다 — 그 자리에서 이으면
+            // 사이가 0 으로 찬 구멍이 된다) 처음부터 받는다.
+            val pending = item.pendingUri
+            val onDisk = if (pending != null) MediaStoreWriter.length(app, pending) else -1L
+            var uri = pending?.takeIf { onDisk >= t.bytes }
             if (uri == null) {
+                if (pending != null && onDisk >= 0) MediaStoreWriter.delete(app, pending)
                 t.partsDone = 0
                 t.bytes = 0
                 t.partSizes.clear()
@@ -1311,7 +1449,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         val dir = workDir(item)
         item.tracks.forEachIndexed { i, t ->
             val f = File(dir, "track$i.part")
-            if (!f.exists()) {
+            // 없거나 적어 둔 자리보다 짧으면(위와 같다 — 아래의 setLength 는 모자란 만큼을 0 으로 채운다) 그 줄기는 처음부터.
+            if (!f.exists() || f.length() < t.bytes) {
                 t.partsDone = 0
                 t.bytes = 0
                 t.partSizes.clear()
@@ -1326,6 +1465,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     /** 줄기의 조각 차례 — HLS 는 재생목록을 (다시) 읽고, DASH 는 미리 정한 것. 실시간·DRM 은 거절. */
     private fun planFor(item: Item, track: Track): Plan {
         track.plan?.let { parts ->
+            // 조각이 하나도 없는 화질(목록이 조각을 적는 꼴을 읽지 못했다 등) — 받을 것이 없는데 빈 파일을 '다 받음' 으로 두지 않는다.
+            if (parts.isEmpty()) throw Refused("조각이 없습니다")
             val mime = track.mimeType ?: "video/mp4"
             return when (mime) {
                 "video/webm", "audio/webm" -> Plan(parts, "webm", mime, Remux.Container.WEBM)
@@ -1338,11 +1479,12 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             is HlsPlaylist.Media -> p
             // 마스터를 곧바로 받으라 했으면 가장 높은 화질로.
             is HlsPlaylist.Master -> readPlaylist(p.variants.first().uri, item.userAgent, item.refererSource, item) as? HlsPlaylist.Media
-                ?: throw Refused(NOT_A_PLAYLIST)
+                ?: throw Refused(NOT_A_PLAYLIST, keepParts = true)
         }
-        if (!media.ended) throw Refused(HLS_LIVE)
-        if (media.segments.isEmpty()) throw Refused("조각이 없습니다")
-        if (media.segments.any { it.key?.isAes128 == false }) throw Refused(HLS_DRM)
+        // 다시 읽은 재생목록이 받을 수 없는 꼴이다 — 조각을 이미 받은 항목이면(이어받기) 받은 것을 남기고 멈춘다([fail] — keepParts).
+        if (!media.ended) throw Refused(HLS_LIVE, keepParts = true)
+        if (media.segments.isEmpty()) throw Refused("조각이 없습니다", keepParts = true)
+        if (media.segments.any { it.key?.isAes128 == false }) throw Refused(HLS_DRM, keepParts = true)
         val (ext, mime, container) = when {
             media.fragmentedMp4 && track.audio -> Triple("m4a", "audio/mp4", Remux.Container.FMP4)
             media.fragmentedMp4 -> Triple("mp4", "video/mp4", Remux.Container.FMP4)
@@ -1390,7 +1532,14 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 item.received = before + n
                 ticker.tick()
             }
-            head?.let { track.offsetUs = Id3Timestamp.firstTimestampUs(it.bytes()) ?: 0 }
+            head?.let {
+                // 앞머리는 서버가 준 바이트다 — 읽다 던져도(깨진 ID3) 받기를 끝내지 않는다. 시각을 모르면 0(합칠 때 맞추지 않을 뿐이다).
+                track.offsetUs = try {
+                    Id3Timestamp.firstTimestampUs(it.bytes()) ?: 0
+                } catch (e: RuntimeException) {
+                    0
+                }
+            }
             track.bytes = at + written
             track.partSizes += written
             track.partsDone++
@@ -1427,9 +1576,10 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         val kind = if (fetched.tooLarge) HlsKeys.BodyKind.TOO_LARGE else HlsKeys.classify(fetched.bytes)
         val size = if (fetched.tooLarge) MAX_KEY_BYTES.toLong() else fetched.bytes.size.toLong()
         val report = HlsKeys.Report(kind, size, fetched.redirects, ordinal, count, crossSite(item, target), replay?.match)
-        if (fetched.tooLarge) throw Refused(keyFailure(report))
+        // 조각을 이미 받은 뒤의 열쇠 실패(이어받을 때 열쇠 서버가 로그인 쪽을 준다 등)는 받은 것을 남기고 멈춘다([fail] — keepParts).
+        if (fetched.tooLarge) throw Refused(keyFailure(report), keepParts = true)
         val candidates = HlsKeys.candidates(fetched.bytes)
-        if (candidates.isEmpty) throw Refused(keyFailure(report))
+        if (candidates.isEmpty) throw Refused(keyFailure(report), keepParts = true)
         debug("hls key kind=$kind bytes=$size exact=${candidates.exact != null} lenient=${candidates.lenient.size} match=${replay?.match}")
         return KeyMaterial(candidates, report)
     }
@@ -1532,7 +1682,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         val secret = key?.let { k ->
             k.chosen ?: run {
                 val probe = readPrefix(item, body, HlsKeys.PROBE_BYTES)
-                val picked = HlsKeys.pick(k.candidates.lenient, partIv, probe.bytes, probe.complete) ?: throw Refused(keyFailure(k.report))
+                val picked = HlsKeys.pick(k.candidates.lenient, partIv, probe.bytes, probe.complete)
+                    ?: throw Refused(keyFailure(k.report), keepParts = true)
                 debug("hls key lenient picked")
                 k.chosen = picked
                 input = SequenceInputStream(ByteArrayInputStream(probe.bytes), body)
@@ -1571,8 +1722,9 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             val tail = try {
                 cipher.doFinal()
             } catch (e: GeneralSecurityException) {
-                // 채움이 맞지 않는다 — 열쇠나 IV 가 틀렸다(다시 받아도 같다).
-                throw Refused(DECRYPT_FAILED)
+                // 채움이 맞지 않는다 — 열쇠나 IV 가 틀렸다(다시 받아도 같다). 앞 조각들은 풀렸는데 이 조각만 그렇다면 조각의 몸이 다른 것(오류 쪽·
+                // 잘린 몸)이다 — 받은 것을 남기고 멈춘다([fail] — keepParts).
+                throw Refused(DECRYPT_FAILED, keepParts = true)
             }
             emit(tail, tail.size)
         }
@@ -1751,11 +1903,16 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         val fetched = try {
             getBody(url, userAgent, page, item, patience, MAX_PLAYLIST_BYTES, stop = stop)
         } catch (e: Streams.TooLarge) {
-            throw Refused("재생목록이 너무 큽니다")
+            throw Refused("재생목록이 너무 큽니다", keepParts = true)
         }
         // 상대 주소(화질·조각·열쇠)는 **넘겨주기 뒤의 주소**에 대어 푼다 — hls.js·ExoPlayer 가 그렇게 풀고, 찾은 미디어의 미리 읽기(MediaProbe)도 그렇다.
         // 처음 주소에 대어 풀면 넘겨준 재생목록의 열쇠를 엉뚱한 곳에 청한다(그곳이 200 의 웹 페이지를 주면 '열쇠를 받지 못했습니다').
-        return HlsPlaylist.parse(fetched.bytes.decodeToString(), fetched.url)
+        return try {
+            HlsPlaylist.parse(fetched.bytes.decodeToString(), fetched.url)
+        } catch (e: RuntimeException) {
+            // 해석기가 서버가 고른 글에 던졌다(뜻밖의 수 등) — 재생목록이 아닌 것으로 친다. 받은 조각이 있으면 남는다([fail]).
+            throw HlsPlaylist.Invalid(NOT_A_PLAYLIST)
+        }
     }
 
     /** 작은 덩이의 몸만 — [getBody] 와 같다(재생목록·DASH 목록처럼 상대 주소를 풀 일이 없는 것: 사이트의 JSON). */
@@ -1802,7 +1959,8 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 fetcher(patience).get(url, headersFor = forHop, onSetCookie = HopHeaders.storeCookies).use { r ->
                     if (r.code != 200 && r.code != 206) throw httpStatus(r)
                     val bytes = try {
-                        Streams.readAll(r.body, limit)
+                        // 덩이마다 그만두기를 본다 — 읽기 시간 제한 안쪽으로 조금씩 흘리는 서버가 살피기·받기 일꾼을 붙잡지 못하게.
+                        Streams.readAll(r.body, limit) { if (stop()) throw Cancelled() }
                     } catch (e: Streams.TooLarge) {
                         if (!keepTooLarge) throw e
                         return Fetched(ByteArray(0), r.url, r.redirects, tooLarge = true)
@@ -1837,7 +1995,9 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
         is Streams.TooLarge -> false
         // 받지 않는 꼴의 주소(넘겨주기의 Location) — 다시 해도 같다.
         is HttpFetcher.UnsafeUrl -> false
-        else -> true
+        // http(s) 밖으로 넘겨줬다·넘겨주기가 끝없다·주소를 읽지 못한다 — 다시 해도 같다(넘겨주기 고리는 한 번에 요청 열한 개다).
+        is HttpFetcher.UnsupportedScheme, is HttpFetcher.TooManyRedirects -> false
+        else -> e.cause !is java.net.MalformedURLException
     }
 
     /** 기다리되 [stop] 이면 곧바로 그만둔다(살피기를 그만둔 사용자를 붙잡지 않는다). */
@@ -1939,14 +2099,31 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     }
 
     private fun finish(item: Item, status: Status, error: String?) {
+        if (status == Status.DONE) shed(item)
         item.status = status
         item.error = error
         item.retrying = 0
         if (status != Status.PAUSED) item.remux = null
+        // 원본 폴더는 그만둔 것만 뒷정리가 지운다([discardRemux]) — 다 담았으면 [runRemux] 가 지웠고, 실패했으면 남겨 다시 묻는다.
+        if (status != Status.PAUSED && status != Status.CANCELLED) item.remuxSource = null
         if (item.kind == Kind.SET && status != Status.PAUSED) forgetPlan(item)
         debug("download $status ${item.savedName} bytes=${item.received} parts=${item.partsDone}/${item.parts} error=${error ?: "-"}")
+        // 알림은 서비스가 띄운다 — 서비스가 아직 뜨지 않았으면(곧바로 끝난 받기) 뜰 때 이것을 보고 알린다. 그만둔 것은 알리지 않는다.
+        item.unannounced = status != Status.CANCELLED
         changed(item)
         saveSoon()
+    }
+
+    /**
+     * 다 받은 것은 다시 받지 않는다 — 이어받는 데만 쓰는 큰 것을 버린다: DASH 의 조각 차례(조각마다 주소 — 수천 줄)·조각 크기, `data:` 주소의 몸.
+     * 쥐고 있으면 목록(downloads.json)을 적을 때마다(받는 동안 1.5초마다) 끝난 항목 모두의 그것이 통째로 다시 쓰인다.
+     */
+    private fun shed(item: Item) {
+        item.tracks.forEach {
+            it.plan = null
+            it.partSizes.clear()
+        }
+        item.url = doneUrl(item.url)
     }
 
     /**
@@ -2006,7 +2183,7 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
                 put(JSONObject()
                     .put("playlistUrl", t.playlistUrl ?: "").put("mimeType", t.mimeType ?: "").put("audio", t.audio)
                     .put("parts", t.parts).put("partsDone", t.partsDone).put("bytes", t.bytes).put("extension", t.extension ?: "")
-                    .put("container", t.container?.name ?: "").put("offsetUs", t.offsetUs)
+                    .put("container", t.container?.name ?: "").put("offsetUs", t.offsetUs).put("variant", t.variant ?: "")
                     .put("partSizes", JSONArray().apply { synchronized(t.partSizes) { t.partSizes.forEach { put(it) } } })
                     .put("plan", t.plan?.let { plan ->
                         JSONArray().apply { plan.forEach { p -> put(JSONArray().put(p.url).put(p.range?.offset ?: -1).put(p.range?.length ?: -1)) } }
@@ -2094,7 +2271,9 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             } else {
                 null
             }
-            tracks += Track(t.optString("playlistUrl").ifEmpty { null }, plan, t.optString("mimeType").ifEmpty { null }, t.optBoolean("audio")).apply {
+            // 화질의 표지(variant)는 옛 파일에 없다 — 없으면 null(링크 갱신이 주소만 본다).
+            val variant = t.optString("variant").ifEmpty { null }
+            tracks += Track(t.optString("playlistUrl").ifEmpty { null }, plan, t.optString("mimeType").ifEmpty { null }, t.optBoolean("audio"), variant).apply {
                 parts = t.optInt("parts")
                 partsDone = t.optInt("partsDone")
                 bytes = t.optLong("bytes")
@@ -2130,8 +2309,11 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     /** 취소·정지 — 받던 일을 멈춘다(어느 쪽인지는 [Item.cancelled]·[Item.pauseRequested] 가 정한다). */
     private class Cancelled : IOException("cancelled")
 
-    /** 다시 해도 안 될 것 — 실시간·DRM·재생목록이 아님 등. 받던 것을 지운다. */
-    private class Refused(message: String) : IOException(message)
+    /**
+     * 다시 해도 안 될 것 — 실시간·DRM·재생목록이 아님 등. 받던 것을 지운다. [keepParts] 면 **조각을 이미 받은 항목에서는** 지우지 않고 멈춘다
+     * ([fail]) — 처음에는 되던 것이 이어받을 때 안 되는 것(다시 읽은 재생목록·열쇠·조각의 몸)은 주소가 만료된 것일 때가 많다.
+     */
+    private class Refused(message: String, val keepParts: Boolean = false) : IOException(message)
 
     /** '내려받기' 폴더에 쓰지 못했다. */
     private class StorageFailure : IOException("storage")
@@ -2151,13 +2333,21 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
     /** 206 의 몸을 어떻게 쓸지([partialStep]). */
     internal enum class Partial { APPEND, MISMATCH, WHOLE }
 
+    /** 이어받기의 416 을 어떻게 할지([unsatisfiedStep]) — 다 받은 것, 처음부터 다시, 그 답대로 실패. */
+    internal enum class Unsatisfied { DONE, RESTART, FAIL }
+
     /** `Content-Range: bytes 100-199/1000`. */
-    private class ContentRange(val start: Long, val total: Long?) {
+    internal class ContentRange(val start: Long, val total: Long?) {
         companion object {
+            /** 읽지 못하면 null — 수가 Long 을 넘는 값(서버가 고른 스무 자리)도 던지지 않고 null. */
             fun parse(value: String?): ContentRange? {
                 val m = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""").find(value ?: return null) ?: return null
-                return ContentRange(m.groupValues[1].toLong(), m.groupValues[3].toLongOrNull())
+                return ContentRange(m.groupValues[1].toLongOrNull() ?: return null, m.groupValues[3].toLongOrNull())
             }
+
+            /** 416 의 `Content-Range`(범위 자리에 별표 하나, 빗금 뒤에 전체 길이)가 말하는 전체 길이 — 없거나 읽지 못하면 null. */
+            fun unsatisfiedTotal(value: String?): Long? =
+                Regex("""bytes\s+\*/(\d+)""").find(value ?: return null)?.groupValues?.get(1)?.toLongOrNull()
         }
     }
 
@@ -2255,11 +2445,67 @@ class DownloadCenter(context: Context, private val network: NetworkPath) {
             else -> Partial.WHOLE
         }
 
+        /**
+         * 이어받기의 416 — [resumeAt] 은 `Range` 로 물은 자리, [knownTotal] 은 앞서 안 전체 길이(모르면 0 이하), [serverTotal] 은 그 416 이 말한 전체
+         * 길이(없으면 null). 받은 만큼이 전체면 다 받은 것(DONE), 아니면 **처음부터 다시**(RESTART) — 서버의 파일이 받은 자리보다 짧아졌거나 자리가
+         * 어긋난 것이라 같은 범위로 다시 물으면 영영 416 이다. 범위를 묻지 않았는데 온 416 은 그 답대로(FAIL).
+         */
+        internal fun unsatisfiedStep(resumeAt: Long, knownTotal: Long, serverTotal: Long?): Unsatisfied = when {
+            resumeAt <= 0 -> Unsatisfied.FAIL
+            knownTotal == resumeAt -> Unsatisfied.DONE
+            knownTotal <= 0 && serverTotal == resumeAt -> Unsatisfied.DONE
+            else -> Unsatisfied.RESTART
+        }
+
+        /**
+         * 이어받는 요청에 더하는 머리 — [resumeAt] 이 0 이면 없다. `Range` 와 함께 **`Accept-Encoding: identity`** 를 싣는다: 플랫폼의 HTTP 는 그
+         * 머리가 없으면 gzip 을 청해 스스로 풀므로 받은 바이트 수는 푼 바이트의 수인데, 서버의 범위는 보내는 꼴(압축본)의 자리다 — 압축해 주는
+         * 서버에서는 이어받은 자리가 어긋난다(크롬도 이어받는 요청에 identity 를 싣는다). `If-Range` 는 강한 ETag, 없으면 Last-Modified — 그 사이
+         * 파일이 바뀌었으면 서버가 통째로(200) 준다. 서버가 준 값에 제어 글자가 있으면 싣지 않는다([headerSafe]).
+         */
+        internal fun resumeHeaders(resumeAt: Long, etag: String?, lastModified: String?): Map<String, String> {
+            if (resumeAt <= 0) return emptyMap()
+            return buildMap {
+                put("Range", "bytes=$resumeAt-")
+                put("Accept-Encoding", "identity")
+                (headerSafe(etag)?.takeUnless { it.startsWith("W/") } ?: headerSafe(lastModified))?.let { put("If-Range", it) }
+            }
+        }
+
+        /**
+         * 요청 머리의 값으로 되돌려 보내도 되는가 — 제어 글자(탭 포함)·DEL 이 있으면 null. 플랫폼의 HTTP 는 그런 값에 런타임 예외를 던지고, 그 값
+         * (`ETag`·`Last-Modified`)은 서버가 고른다.
+         */
+        internal fun headerSafe(value: String?): String? = value?.takeIf { v -> v.none { it < ' ' || it.code == 0x7f } }
+
+        /** 응답이 압축돼(identity 가 아닌 `Content-Encoding`) 왔는가. */
+        internal fun coded(contentEncoding: String?): Boolean {
+            val value = contentEncoding?.trim().orEmpty()
+            return value.isNotEmpty() && !value.equals("identity", ignoreCase = true)
+        }
+
+        /** 받던 줄기의 화질 표지([old])와 새로 고른 것([new])을 이어도 되는가 — 둘 다 알면 같아야 한다. 하나라도 모르면 주소만 본다(옛 항목). */
+        internal fun sameVariant(old: String?, new: String?): Boolean = old == null || new == null || old == new
+
+        /** DASH 화질의 표지 — 대역폭·크기·코덱(같은 영상의 다른 화질은 이것이 다르다. `id` 는 목록을 다시 지을 때 바뀔 수 있어 보지 않는다). */
+        internal fun dashVariant(bandwidth: Long, width: Int?, height: Int?, codecs: String?): String =
+            "$bandwidth/${width ?: 0}x${height ?: 0}/${codecs.orEmpty()}"
+
+        /** 다 받은 항목이 쥘 주소 — `data:` 주소는 몸(수 MB 일 수 있다)을 떼고 머리만 남긴다. 그 밖은 그대로. */
+        internal fun doneUrl(url: String): String =
+            if (url.startsWith("data:", ignoreCase = true)) url.substringBefore(',').take(MAX_DATA_HEAD) else url
+
+        private const val MAX_DATA_HEAD = 80
+
         const val NOT_A_PLAYLIST = "재생목록이 아닙니다"
         const val NOT_A_MANIFEST = "DASH 목록이 아닙니다"
+        const val MANIFEST_TOO_LARGE = "DASH 목록이 너무 큽니다"
         const val HLS_LIVE = "실시간 방송은 받지 않습니다"
         const val HLS_DRM = "DRM 이 걸린 영상은 받지 않습니다"
         const val SAVE_FAILED = "저장하지 못했습니다"
         const val PAUSED_BY_USER = "멈췄습니다"
+
+        /** 포그라운드 서비스의 시간 제한(안드로이드 15 부터 `dataSync` 는 하루 6시간)으로 멈췄다 — [DownloadService] 의 `onTimeout`. */
+        const val PAUSED_BY_TIME_LIMIT = "시스템의 시간 제한으로 멈췄습니다"
     }
 }

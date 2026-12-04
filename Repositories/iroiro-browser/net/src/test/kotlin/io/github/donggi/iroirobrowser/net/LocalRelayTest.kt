@@ -658,6 +658,106 @@ class LocalRelayTest {
         }
     }
 
+    @Test
+    fun 원격이_답하다_끊거나_머리가_너무_크면_손님_탓으로_돌리지_않고_502() {
+        // 원격이 머리를 주다 끊으면(IOException) 말없이 닫았고, 원격의 머리가 상한을 넘으면 손님에게 431('네 요청 머리가 크다')이 갔다.
+        val cases = listOf(
+            "HTTP/1.1 200 OK\r\nX-Half: 1\r\n" to "upstream-closed",
+            "HTTP/1.1 200 OK\r\nX-Fill: " + "a".repeat(HttpHead.MAX_BYTES + 1024) to "upstream-head-too-large",
+        )
+        for ((raw, marker) in cases) {
+            val up = keep(FakeUpstream(rawReply = raw))
+            val events = Events()
+            val relay = relayTo(up.port, listener = events)
+            for (request in listOf("CONNECT example.test:443 HTTP/1.1\r\n", "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n")) {
+                val s = connect(relay)
+                s.send(request + auth(relay) + "\r\n")
+                val reply = s.head()
+                assertEquals(502, reply.status, "$marker ${request.substringBefore(' ')}")
+                assertEquals(marker, reply.header(LocalRelay.MARKER), request.substringBefore(' '))
+            }
+            assertEquals(2, up.startLines.size)
+        }
+    }
+
+    @Test
+    fun 몸을_올리는_동안에는_원격의_시한이_돌지_않는다() {
+        // 원격은 몸을 다 받기 전에는 답하지 않는다 — 시한(여기서는 500ms)보다 오래 걸리는 올리기가 upstream-timeout 으로 끊겼다.
+        val up = keep(FakeUpstream())
+        val relay = keep(LocalRelay(UpstreamProxy(false, "127.0.0.1", up.port, "up-user", "up-pass"), null, null, headTimeoutMs = 500)).start()
+        val s = connect(relay)
+        val piece = "x".repeat(100)
+        val pieces = 15
+        s.send("POST http://example.test/upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: ${piece.length * pieces}\r\n" + auth(relay) + "\r\n")
+        repeat(pieces) {
+            Thread.sleep(100)
+            s.send(piece)
+        }
+        val reply = s.head()
+        assertEquals(200, reply.status, "올리는 중에 끊겼다: ${reply.header(LocalRelay.MARKER)}")
+        assertEquals("ok", String(reply.extra) + s.getInputStream().readBytes().decodeToString())
+        assertEquals(listOf(piece.length * pieces), up.bodyBytes.toList())
+
+        // 올리기가 멈추면 시한이 돈다 — 몸을 조금만 보내고 멈춘 요청은 시간 초과로 끝난다.
+        val stalled = connect(relay)
+        stalled.send("POST http://example.test/upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1000\r\n" + auth(relay) + "\r\n")
+        stalled.send(piece)
+        val timedOut = stalled.head()
+        assertEquals(502, timedOut.status)
+        assertEquals("upstream-timeout", timedOut.header(LocalRelay.MARKER))
+    }
+
+    @Test
+    fun 답을_넘기기_시작한_뒤의_뜻밖의_예외에는_502_를_덧쓰지_않는다() {
+        // 응답 머리와 몸을 넘긴 뒤 원격을 읽다 런타임 예외가 나면(TLS 구현) 일꾼의 그물이 502 를 써서, 그 글이 응답의 몸 뒤에 붙었다.
+        val up = keep(FakeUpstream())
+        val tls = object : javax.net.ssl.SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = emptyArray()
+            override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+            override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket = ThrowingTls(s!!, FakeUpstream.OK.length)
+            override fun createSocket(host: String?, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress?, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                throw UnsupportedOperationException()
+        }
+        val logs = CopyOnWriteArrayList<String>()
+        val relay = keep(LocalRelay(UpstreamProxy(true, "127.0.0.1", up.port, "up-user", "up-pass"), tls, null, log = { logs += it })).start()
+        val s = connect(relay)
+        s.send("GET http://example.test/x HTTP/1.1\r\nHost: example.test\r\n" + auth(relay) + "\r\n")
+        val reply = s.head()
+        assertEquals(200, reply.status)
+        assertEquals("ok", String(reply.extra) + s.getInputStream().readBytes().decodeToString(), "응답의 몸 뒤에 다른 것이 붙었다")
+        // 예외는 정말 났다(그물이 잡았다) — 나지 않았다면 이 시험은 아무것도 보지 못한 것이다.
+        val deadline = System.currentTimeMillis() + 3_000
+        while (logs.none { it.startsWith("relay failed") } && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertTrue(logs.any { it == "relay failed (IllegalStateException)" }, logs.toString())
+        // 응답을 시작하기 전의 뜻밖의 예외는 그대로 502 다(시험 `일꾼에서_뜻밖의_예외가_나면_그_손님만_502_로_끝낸다`).
+    }
+
+    @Test
+    fun 스스로_만든_오류_응답의_까닭만_기억한다() {
+        // 앱은 응답의 X-Iroiro-Relay 머리를 믿기 전에 중계에 묻는다 — 그 머리는 사이트도 달 수 있다(평문 http 의 응답 머리는 그대로 넘어온다).
+        val forged = "HTTP/1.1 502 Bad Gateway\r\n${LocalRelay.MARKER}: not-configured\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        val up = keep(FakeUpstream(rawReply = forged))
+        val relay = relayTo(up.port)
+        val s = connect(relay)
+        s.send("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n" + auth(relay) + "\r\n")
+        val passed = s.head()
+        assertEquals("not-configured", passed.header(LocalRelay.MARKER), "사이트가 단 머리는 손님에게 그대로 간다")
+        assertFalse(relay.answeredRecently("not-configured"), "넘겨준 응답을 제 것으로 기억했다")
+        // 스스로 만든 것은 기억한다 — 까닭마다, 잠깐만.
+        val own = keep(LocalRelay(null, null, null)).start()
+        assertFalse(own.answeredRecently("not-configured"))
+        val t = connect(own)
+        t.send("GET http://example.test/ HTTP/1.1\r\n" + auth(own) + "\r\n")
+        assertEquals("not-configured", t.head().header(LocalRelay.MARKER))
+        assertTrue(own.answeredRecently("not-configured"))
+        assertFalse(own.answeredRecently("upstream-auth"))
+        Thread.sleep(20)
+        assertFalse(own.answeredRecently("not-configured", withinMs = 5), "기억이 끝나지 않는다")
+    }
+
     private fun readFully(input: InputStream, into: ByteArray) {
         var at = 0
         while (at < into.size) {
@@ -708,6 +808,8 @@ class LocalRelayTest {
         private val connectStatus: Int = 200,
         /** 주면 답(CONNECT 의 200·절대 주소 요청의 `ok`)을 이것이 열릴 때까지 미룬다. */
         private val replyGate: java.util.concurrent.CountDownLatch? = null,
+        /** 주면 계정을 확인한 뒤 이 바이트를 그대로 쓰고 닫는다(CONNECT 든 절대 주소 요청이든) — 끊긴 머리·너무 큰 머리·꾸민 머리를 흉내 낸다. */
+        private val rawReply: String? = null,
         bind: InetAddress = InetAddress.getByName("127.0.0.1"),
     ) : Closeable {
         private val server = ServerSocket(0, 50, bind)
@@ -716,6 +818,9 @@ class LocalRelayTest {
         val startLines = CopyOnWriteArrayList<String>()
         val authorizations = CopyOnWriteArrayList<String?>()
         val headers = CopyOnWriteArrayList<List<Pair<String, String>>>()
+
+        /** 절대 주소 요청마다 받은 몸의 바이트 수. */
+        val bodyBytes = CopyOnWriteArrayList<Int>()
 
         init {
             pool.execute {
@@ -750,6 +855,11 @@ class LocalRelayTest {
                     out.flush()
                     return
                 }
+                if (rawReply != null) {
+                    out.write(rawReply.toByteArray(Charsets.ISO_8859_1))
+                    out.flush()
+                    return
+                }
                 if (head.startLine.startsWith("CONNECT ") && connectStatus != 200) {
                     out.write("HTTP/1.1 $connectStatus Forbidden\r\nContent-Length: 0\r\n\r\n".toByteArray())
                     out.flush()
@@ -771,8 +881,23 @@ class LocalRelayTest {
                         // 중계가 닫았다.
                     }
                 } else {
+                    // 몸이 딸린 요청이면(Content-Length) 다 받은 뒤에 답한다 — 진짜 서버처럼.
+                    val want = head.header("Content-Length")?.toIntOrNull() ?: 0
+                    var got = head.extra.size
+                    val buffer = ByteArray(1024)
+                    try {
+                        while (got < want) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            got += n
+                        }
+                    } catch (e: IOException) {
+                        // 중계가 닫았다.
+                    }
+                    bodyBytes += got
+                    if (got < want) return
                     replyGate?.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray())
+                    out.write(OK.toByteArray())
                     out.flush()
                 }
             }
@@ -782,5 +907,55 @@ class LocalRelayTest {
             server.close()
             pool.shutdownNow()
         }
+
+        companion object {
+            /** 절대 주소 요청에 주는 답 — 머리와 몸(`ok`). */
+            const val OK = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        }
+    }
+
+    /**
+     * TLS 인 척하는 소켓 — 밑의 평문 소켓을 그대로 쓰되 [limit] 바이트를 다 읽어 준 **뒤의** 읽기에서 런타임 예외를 던진다(TLS 구현이 읽다가
+     * 던지는 것을 흉내 낸다 — 응답을 넘기기 시작한 뒤에 나는 뜻밖의 예외).
+     */
+    private class ThrowingTls(private val raw: Socket, private val limit: Int) : javax.net.ssl.SSLSocket() {
+        private var given = 0
+        private val input = object : InputStream() {
+            override fun read(): Int = throw UnsupportedOperationException()
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (given >= limit) throw IllegalStateException("시험 — 읽다가 던짐")
+                val n = raw.getInputStream().read(b, off, minOf(len, limit - given))
+                if (n > 0) given += n
+                return n
+            }
+        }
+
+        override fun getInputStream(): InputStream = input
+        override fun getOutputStream(): java.io.OutputStream = raw.getOutputStream()
+        override fun close() = raw.close()
+        override fun isClosed(): Boolean = raw.isClosed
+        override fun setSoTimeout(timeout: Int) {
+            raw.soTimeout = timeout
+        }
+
+        override fun startHandshake() {}
+        override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+        override fun getEnabledCipherSuites(): Array<String> = emptyArray()
+        override fun setEnabledCipherSuites(suites: Array<String>?) {}
+        override fun getSupportedProtocols(): Array<String> = emptyArray()
+        override fun getEnabledProtocols(): Array<String> = emptyArray()
+        override fun setEnabledProtocols(protocols: Array<String>?) {}
+        override fun getSession(): javax.net.ssl.SSLSession = throw UnsupportedOperationException()
+        override fun addHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) {}
+        override fun removeHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) {}
+        override fun setUseClientMode(mode: Boolean) {}
+        override fun getUseClientMode(): Boolean = true
+        override fun setNeedClientAuth(need: Boolean) {}
+        override fun getNeedClientAuth(): Boolean = false
+        override fun setWantClientAuth(want: Boolean) {}
+        override fun getWantClientAuth(): Boolean = false
+        override fun setEnableSessionCreation(flag: Boolean) {}
+        override fun getEnableSessionCreation(): Boolean = true
     }
 }

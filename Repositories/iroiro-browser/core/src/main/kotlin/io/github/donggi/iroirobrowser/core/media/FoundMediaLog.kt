@@ -222,10 +222,16 @@ class FoundMediaLog(
         val e = entries[MediaSniffer.key(url)] ?: return
         when (playlist) {
             is HlsPlaylist.Master -> {
+                val children = playlist.childUris
+                // 아래 주소들은 이 항목이 있는 동안 쥔다 — 쥘 수 없을 만큼 크면 읽지 못한 것으로 둔다([MAX_CHILDREN]).
+                if (children.size > MAX_CHILDREN || children.sumOf { it.length.toLong() } > MAX_CHILD_CHARS) {
+                    e.read = Read.FAILED
+                    return
+                }
                 e.read = Read.MASTER
                 e.master = Master(
                     playlist.variants.size, playlist.audio.count { it.uri != null }, playlist.subtitles.count { it.uri != null },
-                    playlist.childUris.mapTo(HashSet()) { MediaSniffer.key(it) },
+                    children.mapTo(HashSet()) { MediaSniffer.key(it) },
                 )
             }
             is HlsPlaylist.Media -> e.read = Read.MEDIA
@@ -298,6 +304,15 @@ class FoundMediaLog(
 
         /** 페이지마다 뒤에서 읽는 HLS 재생목록의 수. */
         const val MAX_READS_PER_PAGE = 6
+
+        /**
+         * 읽은 마스터 하나가 쥐는 아래 주소의 수와 글자 수 합 — 넘으면 그 마스터를 쥐지 않는다(읽지 못한 것으로 — 아래 재생목록은 숨지 않는다).
+         * 재생목록의 상한([HlsPlaylist.MAX_URIS]·[HlsPlaylist.MAX_URI_CHARS])은 한 번 읽는 값이고, 여기는 탭이 그 페이지를 기억하는 동안 내내
+         * 쥔다 — 쪽이 `.m3u8` 을 청하기만 하면 뒤에서 저절로 읽으므로(페이지마다 [MAX_READS_PER_PAGE] 개, 앞 페이지까지) 화질 10만 줄짜리
+         * 마스터 몇 개로 수백 MB 를 쥐게 할 수 있다. 실제 마스터는 화질·소리·자막을 다 해도 수백을 넘지 않는다.
+         */
+        const val MAX_CHILDREN = 1_000
+        const val MAX_CHILD_CHARS = 512L * 1024
 
         private const val SERIES_PREFIX = "series:"
     }

@@ -15,6 +15,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLPeerUnverifiedException
@@ -147,6 +148,15 @@ class LocalRelay(
 
     /** 열려 있는 연결 모두(손님·원격) — [close] 가 끊는다. */
     private val open: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * 원격의 답(터널의 200·넘긴 응답 머리)을 쓰기 시작한 손님 — 그 뒤에 난 뜻밖의 예외에는 502 를 덧쓰지 않는다([handle]). 덧쓰면 그 바이트가
+     * 터널이나 응답의 몸에 섞여 들어간다(길이를 아는 응답이 중간에 끊겼으면 받는 쪽은 502 의 글을 몸의 나머지로 읽는다).
+     */
+    private val answering: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+
+    /** 이 중계가 스스로 만든 오류 응답의 까닭([MARKER] 의 값) → 마지막으로 만든 때(`System.nanoTime`). [answeredRecently]. */
+    private val ownAnswers = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var closed = false
@@ -297,10 +307,11 @@ class LocalRelay(
             log("relay client gone (${e.javaClass.simpleName})")
         } catch (e: RuntimeException) {
             // 뜻밖의 예외 — 이 일꾼 밖으로 내보내면 **앱이 함께 죽는다**(안드로이드는 어느 스레드에서든 잡히지 않은 예외로 프로세스를 죽인다).
-            // 이 손님만 502 로 끝낸다.
+            // 이 손님만 502 로 끝낸다 — 원격의 답을 이미 쓰기 시작했으면 덧쓰지 않고 끊기만 한다([answering]).
             log("relay failed (${e.javaClass.simpleName})")
-            runCatching { respond(client.getOutputStream(), 502, "relay-error") }
+            if (client !in answering) runCatching { respond(client.getOutputStream(), 502, "relay-error") }
         } finally {
+            answering -= client
             if (slot) slots.release()
             forget(client)
             closeQuietly(client)
@@ -332,11 +343,13 @@ class LocalRelay(
             upOut.flush()
             val reply = try {
                 HttpHead.read(up.getInputStream())
-            } catch (e: SocketTimeoutException) {
-                // 원격이 [headTimeoutMs] 안에 답하지 않았다(느린 목적지에 붙는 중 등) — 말없이 끊지 않고 까닭을 준다.
+            } catch (e: IOException) {
+                // 원격이 [headTimeoutMs] 안에 답하지 않았거나(느린 목적지에 붙는 중 등) 답하다 끊었거나 머리가 상한을 넘었다 — 말없이 끊지 않고
+                // 까닭을 준다([upstreamFailure]).
                 if (closed) return
-                log("relay CONNECT $target → upstream timeout")
-                respond(out, 502, "upstream-timeout")
+                val reason = upstreamFailure(e)
+                log("relay CONNECT $target → $reason")
+                respond(out, 502, reason)
                 return
             }
             // 원격이 답하는 사이 중계가 닫혔다 — 터널을 열지 않는다. 연결을 끊는 일은 [closer] 가 따로 하므로 원격의 답이 그보다 먼저 올 수 있다.
@@ -359,6 +372,7 @@ class LocalRelay(
             }
             log("relay CONNECT $target → upstream 200")
             listener.onUpstream(UpstreamEvent.REACHED)
+            answering += client
             out.write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
             if (reply.extra.isNotEmpty()) out.write(reply.extra)
             out.flush()
@@ -394,20 +408,23 @@ class LocalRelay(
             upOut.flush()
             // 원격의 407 은 그대로 넘기지 않는다(클래스 머리말). 몸이 있는 요청이면 원격이 머리를 보내기 전에 몸을 기다릴 수 있어
             // 몸을 먼저 흘려보내며 응답 머리를 읽는다.
+            val uploaded = AtomicLong()
             val pump = try {
-                pool.submit { copy(client.getInputStream(), upOut) }
+                pool.submit { copy(client.getInputStream(), upOut, uploaded) }
             } catch (e: RejectedExecutionException) {
                 // 중계가 닫혔다([close] 가 일꾼을 내렸다) — 넘기지 않고 끝낸다. 던지면 일꾼 스레드가 죽으며 앱이 함께 죽는다([pipe] 와 같다).
                 return
             }
             val reply = try {
-                HttpHead.read(up.getInputStream())
-            } catch (e: SocketTimeoutException) {
-                // 원격이 [headTimeoutMs] 안에 응답 머리를 주지 않았다 — [tunnel] 과 같다.
+                // 몸이 올라가는 동안에는 시한이 돌지 않는다([WhileUploading]) — 30초 넘게 걸리는 올리기가 시간 초과로 끊기지 않게.
+                HttpHead.read(WhileUploading(up.getInputStream(), uploaded))
+            } catch (e: IOException) {
+                // 원격이 [headTimeoutMs] 안에 응답 머리를 주지 않았거나 답하다 끊었거나 머리가 상한을 넘었다 — [tunnel] 과 같다.
                 pump.cancel(true)
                 if (closed) return
-                log("relay ${head.startLine.substringBefore(' ')} $target → upstream timeout")
-                respond(out, 502, "upstream-timeout")
+                val reason = upstreamFailure(e)
+                log("relay ${head.startLine.substringBefore(' ')} $target → $reason")
+                respond(out, 502, reason)
                 return
             }
             if (closed) {
@@ -428,6 +445,7 @@ class LocalRelay(
                 return
             }
             listener.onUpstream(UpstreamEvent.REACHED)
+            answering += client
             out.write((reply.startLine + "\r\n").toByteArray(Charsets.ISO_8859_1))
             for ((name, value) in reply.headers) out.write("$name: $value\r\n".toByteArray(Charsets.ISO_8859_1))
             out.write("\r\n".toByteArray(Charsets.ISO_8859_1))
@@ -541,7 +559,8 @@ class LocalRelay(
         other.cancel(true)
     }
 
-    private fun copy(input: InputStream, output: OutputStream) {
+    /** [input] 을 [output] 으로 흘린다. [moved] 를 주면 넘긴 바이트 수를 더해 간다([WhileUploading] 이 본다). */
+    private fun copy(input: InputStream, output: OutputStream, moved: AtomicLong? = null) {
         val buffer = ByteArray(16 * 1024)
         try {
             while (true) {
@@ -549,10 +568,28 @@ class LocalRelay(
                 if (n < 0) return
                 output.write(buffer, 0, n)
                 output.flush()
+                moved?.addAndGet(n.toLong())
             }
         } catch (e: IOException) {
             // 한쪽이 닫혔다.
         }
+    }
+
+    /** 원격의 답(머리)을 읽지 못한 까닭 — [MARKER] 의 값. 손님의 머리가 큰 것(431)과 갈라, 원격의 탓은 모두 502 로 답한다. */
+    private fun upstreamFailure(e: IOException): String = when (e) {
+        is SocketTimeoutException -> "upstream-timeout"
+        is HttpHead.TooLarge -> "upstream-head-too-large"
+        else -> "upstream-closed"
+    }
+
+    /**
+     * 이 중계가 [withinMs] 안에 [reason] 으로 오류 응답을 **스스로 만들었는가** — 앱이 응답의 [MARKER] 머리를 믿기 전에 묻는다. 그 머리는
+     * 사이트도 달 수 있지만(평문 http 의 응답 머리는 원격을 거쳐 그대로 온다) 이 기억은 이 프로세스 안에만 있어 쪽이 꾸미지 못한다. 아무
+     * 스레드에서나 부른다.
+     */
+    fun answeredRecently(reason: String, withinMs: Long = ANSWER_MEMORY_MS): Boolean {
+        val at = ownAnswers[reason] ?: return false
+        return System.nanoTime() - at <= withinMs * 1_000_000L
     }
 
     private fun respond407(out: OutputStream, keepAlive: Boolean) {
@@ -568,6 +605,7 @@ class LocalRelay(
      * 오류 화면을 그리므로 몸을 읽지 않는다). 그 쪽은 목적지의 출처에서 열리므로 스크립트·바깥 자원을 막는다(CSP).
      */
     private fun respond(out: OutputStream, status: Int, reason: String) {
+        if (status >= 400) ownAnswers[reason] = System.nanoTime()
         val page = if (status >= 400) runCatching { errorPage(status, reason) }.getOrNull() else null
         val body = page?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
         val type = if (page != null) "Content-Type: text/html; charset=utf-8\r\n$PAGE_POLICY\r\n" else ""
@@ -603,9 +641,45 @@ class LocalRelay(
         }
     }
 
+    /**
+     * 원격의 응답 머리를 기다리는 읽기 — 시한(소켓의 읽기 시간 제한)이 찼어도 **그 사이 손님의 몸이 원격으로 더 올라갔으면** 다시 기다린다.
+     * 원격은 몸을 다 받기 전에는 답하지 않으므로, 시한을 그대로 두면 그보다 오래 걸리는 올리기(평문 http 의 큰 POST·PUT)가 `upstream-timeout`
+     * 으로 끊긴다. 올리기가 멈춘 채(또는 다 올린 뒤) 시한이 차면 그때 시간 초과다. 시간 제한에 걸린 소켓은 그대로 다시 읽을 수 있다.
+     */
+    private class WhileUploading(private val input: InputStream, private val uploaded: AtomicLong) : InputStream() {
+        private var seen = uploaded.get()
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            while (true) {
+                try {
+                    return input.read(b, off, len)
+                } catch (e: SocketTimeoutException) {
+                    val now = uploaded.get()
+                    if (now == seen) throw e
+                    seen = now
+                }
+            }
+        }
+    }
+
     companion object {
-        /** 중계가 직접 만든 응답에 다는 머리 — 까닭을 싣는다(앱과 실험이 읽는다). */
+        /** 중계가 직접 만든 응답에 다는 머리 — 까닭을 싣는다(앱과 실험이 읽는다). 사이트도 달 수 있다 — 믿기 전에 [answeredRecently]. */
         const val MARKER = "X-Iroiro-Relay"
+
+        /**
+         * [MARKER] 의 값 가운데 **중계 자신의 일**인 것 — 원격 프록시나 길의 탓이 아니다(뜻밖의 예외·자리 없음·받지 않는 요청·너무 큰 머리).
+         * 앱이 까닭을 고를 때 '프록시에 닿지 못했다' 와 가른다.
+         */
+        val OWN_FAILURES: Set<String> =
+            setOf("relay-error", "busy", "bad-request", "unsupported-target", "head-too-large", "upstream-head-too-large")
+
+        /** [answeredRecently] 가 기억하는 동안 — 중계가 응답을 쓴 때부터 WebView 가 그것을 앱에 알릴 때까지를 넉넉히 덮는다. */
+        const val ANSWER_MEMORY_MS = 10_000L
         const val REALM_PREFIX = "iroiro-relay-"
 
         /** 중계가 스스로 답하는 데우기 주소(클래스 머리말의 '데우기'). */

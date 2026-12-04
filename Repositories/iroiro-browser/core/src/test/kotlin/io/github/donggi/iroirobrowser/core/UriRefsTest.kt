@@ -111,7 +111,51 @@ class UriRefsTest {
     }
 
     @Test
+    fun 바탕을_한_번만_나눠도_같은_답() {
+        val refs = listOf(
+            "g", "./g", "g/", "/g", "//g", "?y", "g?y", "#s", "", ".", "..", "../g", "../../../g", "g/./h", "g/../h", "g:h", "http:g",
+            "a b", "key|1.bin", "1080p:seg.ts", "data:application/octet-stream;base64,AAAA",
+        )
+        for (b in listOf(base, "http://cdn.test", "https://cdn.test/v/x7/index.m3u8?sig=1#f", "index.m3u8", "http://a/b/c/../d")) {
+            val split = UriRefs.base(b)
+            assertEquals(b, split.url)
+            // 같은 바탕에 거듭 대어도(마지막 빗금까지를 기억해 둔다) 답이 같다.
+            for (ref in refs + refs) assertEquals(UriRefs.resolve(b, ref), split.resolve(ref), "바탕 '$b' 참조 '$ref'")
+        }
+    }
+
+    @Test
+    fun 긴_바탕도_참조마다_다시_훑지_않는다() {
+        // 질의가 긴 바탕(지은 주소에는 실리지 않는다)과 마지막 이름이 긴 바탕 — 한 번 나눈 바탕에 대면 참조 하나의 값이 바탕 길이와 상관없다.
+        // 참조마다 바탕을 다시 나누면 5만 × 1 MB 다. 따로 된 스레드에서 돌려 되돌린 판도 시험이 멈추지 않고 깨지게 한다.
+        val bases = listOf("https://cdn.test/v/i.m3u8?" + "t".repeat(1024 * 1024), "https://cdn.test/v/" + "n".repeat(1024 * 1024))
+        var got = emptyList<String>()
+        val worker = Thread {
+            got = bases.map { b ->
+                val split = UriRefs.base(b)
+                var last = ""
+                repeat(50_000) { last = split.resolve("s$it.ts") }
+                last
+            }
+        }.apply { isDaemon = true }
+        worker.start()
+        worker.join(3_000)
+        assertFalse(worker.isAlive, "한 번 나눈 바탕에 대는 일이 10초 안에 끝나지 않았다")
+        assertEquals(listOf("https://cdn.test/v/s49999.ts", "https://cdn.test/v/s49999.ts"), got)
+    }
+
+    @Test
     fun 출처() {
+        // 권한부에 역슬래시·빈칸·제어 글자가 있으면 출처가 없다 — 브라우저는 역슬래시를 빗금으로 읽어 호스트가 a.test 인데, 여기서는 그 뒤의
+        // `@` 앞을 사용자 정보로 떼어 evil.test 로 읽는다(그 출처로 '같은 출처' 를 정하면 쪽의 주소·머리가 다른 호스트에 실린다).
+        val backslash = 92.toChar()
+        assertNull(UriRefs.origin("https://a.test$backslash@evil.test/x"))
+        assertNull(UriRefs.origin("https://a.test${backslash}evil.test/x"))
+        assertNull(UriRefs.origin("https://user${backslash}name@a.test/x"))
+        assertNull(UriRefs.origin("https://a.te st/x"))
+        assertNull(UriRefs.origin("https://a.test" + 9.toChar() + "/x"))
+        // 길·질의의 역슬래시는 출처와 상관없다.
+        assertEquals("https://a.test", UriRefs.origin("https://a.test/p?x=$backslash@evil.test/"))
         assertEquals("https://cdn.test", UriRefs.origin("https://CDN.test:443/a/b?c#d"))
         assertEquals("http://cdn.test:8080", UriRefs.origin("http://user:pw@cdn.test:8080/x"))
         assertEquals("https://[::1]:8443", UriRefs.origin("https://[::1]:8443/k"))

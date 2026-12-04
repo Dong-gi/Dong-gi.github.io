@@ -2,6 +2,7 @@ package io.github.donggi.iroirobrowser.net
 
 import java.io.ByteArrayInputStream
 import java.io.Closeable
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -48,7 +49,7 @@ class HttpFetcher(
         fun header(name: String): String? = connection.getHeaderField(name)
 
         val body: InputStream by lazy {
-            if (code < 400) connection.inputStream else connection.errorStream ?: ByteArrayInputStream(ByteArray(0))
+            Guarded(guarded { if (code < 400) connection.inputStream else connection.errorStream ?: ByteArrayInputStream(ByteArray(0)) })
         }
 
         override fun close() {
@@ -85,12 +86,18 @@ class HttpFetcher(
             c.connectTimeout = connectTimeoutMs
             c.readTimeout = readTimeoutMs
             c.useCaches = false
-            for ((name, value) in headersFor(current)) c.setRequestProperty(name, value)
+            val headers = headersFor(current)
             val code = try {
+                for ((name, value) in headers) c.setRequestProperty(name, value)
                 c.responseCode
             } catch (e: IOException) {
                 c.disconnect()
                 throw e
+            } catch (e: RuntimeException) {
+                // 플랫폼의 HTTP 가 던진 런타임 예외 — 머리 값의 제어 글자(서버가 준 값을 되돌려 보낼 때), 서버의 이상한 답. 이 요청의 실패다
+                // (부른 쪽은 IOException 만 받아 낸다 — 일꾼 스레드 밖으로 나가면 앱이 죽는다).
+                c.disconnect()
+                throw IOException("http stack failed: ${e.javaClass.simpleName}", e)
             }
             val cookies = c.headerFields.entries.filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }.flatMap { it.value }
             if (cookies.isNotEmpty()) onSetCookie(current, cookies)
@@ -122,8 +129,31 @@ class HttpFetcher(
         return u
     }
 
+    /**
+     * 응답의 몸 — 플랫폼의 HTTP 가 **읽는 중에** 던지는 런타임 예외를 IOException 으로 바꾼다. 서버가 고른 값 하나로 난다(`Content-Length: -2` 면
+     * 안드로이드의 OkHttp 가 몸을 읽을 때 IllegalArgumentException 을 던진다 — 소스로 읽은 것). 부른 쪽은 IOException 만 받아 낸다.
+     */
+    internal class Guarded(input: InputStream) : FilterInputStream(input) {
+        override fun read(): Int = guarded { `in`.read() }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = guarded { `in`.read(b, off, len) }
+
+        override fun skip(n: Long): Long = guarded { `in`.skip(n) }
+
+        override fun available(): Int = guarded { `in`.available() }
+
+        override fun close() = guarded { `in`.close() }
+    }
+
     companion object {
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+
+        /** [block] 이 던진 런타임 예외를 IOException 으로. */
+        internal inline fun <T> guarded(block: () -> T): T = try {
+            block()
+        } catch (e: RuntimeException) {
+            throw IOException("http stack failed: ${e.javaClass.simpleName}", e)
+        }
 
         /** 역슬래시(92)·제어 글자가 없는가 — 크로미움·OkHttp 는 역슬래시를 `/` 로 읽어, 그런 주소는 읽는 곳마다 호스트가 갈린다. */
         private fun plain(text: String): Boolean = text.none { it.code == 92 || it < ' ' || it.code == 0x7f }

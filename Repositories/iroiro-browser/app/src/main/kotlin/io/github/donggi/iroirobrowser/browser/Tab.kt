@@ -90,4 +90,32 @@ class Tab(val id: Long, var webView: WebView?) {
     var bridge: PageBridge? = null
 
     val label: String get() = title.ifBlank { url.ifBlank { "새 탭" } }
+
+    /**
+     * 주소창의 주소가 열지 못한 그 주소다 — 그 위에 뜬 것은 오류 쪽(WebView 의 'Webpage not available', 중계·프록시 서버의 오류 쪽)이라 그동안
+     * 오는 제목은 그 주소의 쪽 제목이 아니다(탭·세션·방문 기록에 적지 않는다). 새 쪽이 커밋되면 [error] 가 걷혀 거짓이 된다.
+     */
+    val errorOnUrl: Boolean get() = error?.url == url
+
+    /**
+     * 덮개가 **커밋되지 않은 오류**의 것이고 그 아래에 앞 쪽이 그대로 살아 있다(인증서 오류 — 넘기지 않아 탐색이 멈췄다). 이때의 뒤로 가기는
+     * 덮개만 걷는다 — WebView 에 뒤로 가라고 하면 화면에 남은 그 앞 쪽을 건너뛴다.
+     */
+    val coversLivePage: Boolean
+        get() = error?.let { !it.committed && !it.dismissed } == true && committedUrl.isNotEmpty() && url == committedUrl
+
+    companion object {
+        /**
+         * 접을 탭 — 살아 있는 탭 [live] 가 [limit] 를 넘는 만큼, 가장 오래 안 본 것부터. 지금 탭 [current] 과 [held](뒤에서 재생·녹화·가로채기·
+         * blob 넘겨받기 — 쪽이 멈추면 받기도 멈춘다)는 접지 않는다. **지금 탭을 연 탭도 접지 않는다** — 새 창(`window.open`)은 WebView 가 연 탭에서
+         * 내용을 건네받고(그 전에 연 탭이 사라지면 빈 탭이 된다) 연 쪽의 스크립트가 그 창을 채우거나 답을 기다린다(`window.opener`). 그래서
+         * 살아 있는 탭이 [limit] 보다 하나 많을 수 있다.
+         */
+        internal fun toFreeze(live: List<Tab>, limit: Int, current: Tab?, held: (Tab) -> Boolean): List<Tab> {
+            if (live.size <= limit) return emptyList()
+            return live.filter { it != current && it.id != current?.openerId && !held(it) }
+                .sortedBy { it.lastShown }
+                .take(live.size - limit)
+        }
+    }
 }

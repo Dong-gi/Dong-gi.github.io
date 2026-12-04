@@ -16,7 +16,30 @@ object UriRefs {
     fun resolve(base: String, ref: String): String {
         val r = split(ref)
         if (r.scheme != null) return compose(r.scheme, r.authority, removeDots(r.path), r.query, r.fragment)
-        val b = split(base)
+        return against(split(base), r, ref)
+    }
+
+    /**
+     * 한 바탕에 참조 여럿을 댈 때 — 바탕을 **한 번만** 나눈다([resolve] 와 같은 답). 참조마다 바탕을 다시 나누면 참조 하나의 값이 바탕의
+     * 길이(질의까지)에 비례한다 — 지은 주소에 실리지 않는 긴 질의가 붙은 바탕(쪽이 고른 주소·넘겨주기의 `Location`)과 줄이 많은 재생목록이
+     * 만나면 줄 수 × 바탕 길이다(1 MB 의 바탕과 10만 줄 — 뒤에서 저절로 읽는 일꾼이 몇 분씩 묶인다).
+     */
+    class Base internal constructor(val url: String) {
+        private val parts = split(url)
+
+        /** [ref] 를 이 바탕에 대어 푼다. 바탕에 스킴이 없으면 [ref] 그대로. */
+        fun resolve(ref: String): String {
+            val r = split(ref)
+            if (r.scheme != null) return compose(r.scheme, r.authority, removeDots(r.path), r.query, r.fragment)
+            return against(parts, r, ref)
+        }
+    }
+
+    /** [url] 을 바탕으로 — 참조 여럿을 댈 때([Base]). */
+    fun base(url: String): Base = Base(url)
+
+    /** 스킴 없는 참조 [r](원래 글 [ref])를 바탕 [b] 에 댄다(RFC 3986 5.2.2). */
+    private fun against(b: Parts, r: Parts, ref: String): String {
         val scheme = b.scheme ?: return ref
         val authority: String?
         val path: String
@@ -41,12 +64,18 @@ object UriRefs {
     /**
      * 주소의 출처 — `https://host` 꼴(스킴·호스트는 소문자, 사용자 정보는 떼고, 기본 포트는 뺀다). http·https 가 아니거나 호스트가 없거나 포트가
      * 숫자가 아니면 null.
+     *
+     * **권한부에 역슬래시·빈칸·제어 글자가 있어도 null** — 브라우저(와 OkHttp)는 `http(s)` 주소의 역슬래시를 빗금으로 읽어 호스트가 그 앞에서
+     * 끝나는데(`https://a.test\@b.test/` 의 호스트는 `a.test`), 여기서는 권한부가 다음 빗금까지라 그 뒤의 `@` 앞을 사용자 정보로 떼고 `b.test` 로
+     * 읽는다. 그렇게 읽은 출처로 '같은 출처' 를 정하면 쪽의 주소·쪽이 단 머리가 다른 호스트에 실린다. 읽는 곳마다 갈리는 주소에는 출처가 없다.
      */
     fun origin(url: String): String? {
         val p = split(url)
         val scheme = p.scheme?.lowercase(Locale.ROOT) ?: return null
         if (scheme != "http" && scheme != "https") return null
-        val authority = p.authority?.substringAfterLast('@') ?: return null
+        val whole = p.authority ?: return null
+        if (whole.any { it.code == BACKSLASH || it <= ' ' || it.code == 0x7F }) return null
+        val authority = whole.substringAfterLast('@')
         val host: String
         val port: String?
         if (authority.startsWith("[")) {
@@ -71,7 +100,14 @@ object UriRefs {
         return "$scheme://${host.lowercase(Locale.ROOT)}$portPart"
     }
 
-    private class Parts(val scheme: String?, val authority: String?, val path: String, val query: String?, val fragment: String?)
+    private class Parts(val scheme: String?, val authority: String?, val path: String, val query: String?, val fragment: String?) {
+        /** 길의 마지막 빗금까지([merge]) — 처음 쓸 때 한 번 짓는다(같은 값이라 스레드가 겹쳐도 된다). */
+        @Volatile
+        var directory: String? = null
+    }
+
+    /** 역슬래시의 코드 — 글자로 적지 않는다(도구·셸이 이스케이프를 먹는다). */
+    private const val BACKSLASH = 92
 
     /** RFC 3986 부록 B 의 꼴. 질의 기호는 글자 묶음으로 적었다(빗금 앞 표시 없이). */
     private val SHAPE = Regex("(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)([?]([^#]*))?(#(.*))?")
@@ -96,8 +132,9 @@ object UriRefs {
     /** RFC 3986 5.2.3 — 바탕에 권한부가 있고 길이 비었으면 빗금 하나, 아니면 바탕 길의 마지막 빗금까지에 잇는다. */
     private fun merge(base: Parts, path: String): String {
         if (base.authority != null && base.path.isEmpty()) return "/$path"
-        val slash = base.path.lastIndexOf('/')
-        return if (slash < 0) path else base.path.substring(0, slash + 1) + path
+        // 마지막 빗금이 없으면 빈 글(-1 + 1 = 0)이라 길만 남는다.
+        val directory = base.directory ?: base.path.substring(0, base.path.lastIndexOf('/') + 1).also { base.directory = it }
+        return directory + path
     }
 
     /**

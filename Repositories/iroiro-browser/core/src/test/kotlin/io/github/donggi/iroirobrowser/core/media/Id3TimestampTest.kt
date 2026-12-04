@@ -47,6 +47,20 @@ class Id3TimestampTest {
     }
 
     @Test
+    fun 조각이_적은_길이가_틀려도_배열_밖을_읽지_않는다() {
+        fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }
+        // ID3v2.3 — 머리(확장 머리 표시 [flags])와 그 뒤의 [body]. 태그 길이는 60 이라 하고 실제로도 그만큼 채운다.
+        fun v3(flags: Int, body: ByteArray) = "ID3".toByteArray() + bytes(3, 0, flags) + syncsafe(60) + body + ByteArray(60 - body.size)
+        // 확장 머리의 길이(보통 정수)에 맨 위 비트가 섰다 — 음수라 읽는 자리가 배열 앞으로 간다.
+        assertNull(Id3Timestamp.firstTimestampUs(v3(0x40, bytes(0xFF, 0xFF, 0xFF, 0xF0))))
+        // 길이 + 4 가 Int 를 넘는다.
+        assertNull(Id3Timestamp.firstTimestampUs(v3(0x40, bytes(0x7F, 0xFF, 0xFF, 0xFE))))
+        // 틀의 길이가 커서 자리 + 길이가 Int 를 넘는다 — 넘친 값이 '태그 안' 검사를 지나면 다음 자리가 음수가 된다.
+        assertNull(Id3Timestamp.firstTimestampUs(v3(0, "TIT2".toByteArray() + bytes(0x7F, 0xFF, 0xFF, 0xFF, 0, 0))))
+        assertNull(Id3Timestamp.firstTimestampUs(v3(0, "PRIV".toByteArray() + bytes(0x7F, 0xFF, 0xFF, 0xFF, 0, 0))))
+    }
+
+    @Test
     fun 없거나_다른_소유자() {
         assertNull(Id3Timestamp.firstTimestampUs(byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x50, 0x80.toByte(), 0, 0x1F, 0xFC.toByte())))
         assertNull(Id3Timestamp.firstTimestampUs(tag(90_000L, owner = "com.example.other")))

@@ -92,8 +92,11 @@ class CaptureService : Service() {
             .setContentIntent(openBrowser())
         if (first != null) {
             builder.setContentText(CaptureText.status(this, first.recording, first.capture))
-                .addAction(Notification.Action.Builder(null, getString(R.string.capture_save), action(ACTION_SAVE)).build())
-                .addAction(Notification.Action.Builder(null, getString(R.string.capture_cancel), action(ACTION_CANCEL)).build())
+            // '저장' 은 저장할 것이 있을 때만 — 담긴 것이 없는 가로채기(기다리는 중·DRM)뿐이면 두지 않는다(막대와 같다).
+            if (CaptureRegistry.anySavable(active)) {
+                builder.addAction(Notification.Action.Builder(null, getString(R.string.capture_save), action(ACTION_SAVE)).build())
+            }
+            builder.addAction(Notification.Action.Builder(null, getString(R.string.capture_cancel), action(ACTION_CANCEL)).build())
         }
         return builder.build()
     }

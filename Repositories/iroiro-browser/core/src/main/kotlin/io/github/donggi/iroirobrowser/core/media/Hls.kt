@@ -98,11 +98,17 @@ sealed class HlsPlaylist {
 
         /** [text] 를 읽는다. [baseUrl] 은 재생목록의 주소(상대 주소를 푼다). 재생목록이 아니면 [Invalid]. */
         fun parse(text: String, baseUrl: String): HlsPlaylist {
-            val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            // 맨 앞의 BOM(U+FEFF)은 뗀다 — RFC 8216 4.1 은 금하지만 그렇게 내는 서버가 있고, 쪽의 재생기는 그대로 튼다(브라우저가 응답을 글로
+            // 풀 때 BOM 이 떨어진다). 앱은 바이트를 그대로 글로 바꿔 BOM 이 첫 줄에 붙어 온다.
+            val body = if (text.isNotEmpty() && text[0].code == BOM) text.substring(1) else text
+            val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
             if (lines.firstOrNull()?.startsWith("#EXTM3U") != true) throw Invalid("#EXTM3U 가 없다")
-            val budget = Budget()
-            return if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) master(lines, baseUrl, budget) else media(lines, baseUrl, budget)
+            val budget = Budget(baseUrl)
+            return if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) master(lines, budget) else media(lines, budget)
         }
+
+        /** 바이트 순서 표시 — 글자로 적지 않는다(소스에 보이지 않는 글자를 두지 않는다). */
+        private const val BOM = 0xFEFF
 
         /** 한 재생목록에서 지을 주소의 수 — 2초 조각으로 55시간. */
         const val MAX_URIS = 100_000
@@ -114,12 +120,15 @@ sealed class HlsPlaylist {
          * 지은 주소의 수와 글자 수를 센다 — 넘으면 [Invalid]. 주소마다 바탕 주소가 통째로 붙으므로 줄이 짧아도 지은 글은 클 수 있다: 바탕 길이가
          * 4 KB 인 2 MB 재생목록의 한 글자 줄 백만 개는 4 GB 다. 찾은 재생목록은 쪽이 고른 것을 뒤에서 저절로 읽으므로(MediaProbe) 그 쪽 하나가
          * 앱을 메모리 부족으로 죽였을 것이다.
+         *
+         * 바탕([baseUrl] — 재생목록의 주소)은 한 번만 나눈다([UriRefs.Base] — 줄마다 다시 나누면 줄 수 × 바탕 길이다).
          */
-        private class Budget {
+        private class Budget(baseUrl: String) {
+            private val base = UriRefs.base(baseUrl)
             private var uris = 0
             private var chars = 0L
 
-            fun resolve(base: String, ref: String): String {
+            fun resolve(ref: String): String {
                 if (++uris > MAX_URIS) throw Invalid("주소가 너무 많다")
                 val url = HlsPlaylist.resolve(base, ref)
                 chars += url.length
@@ -128,7 +137,7 @@ sealed class HlsPlaylist {
             }
         }
 
-        private fun master(lines: List<String>, base: String, budget: Budget): Master {
+        private fun master(lines: List<String>, budget: Budget): Master {
             val variants = ArrayList<Variant>()
             val audio = ArrayList<Rendition>()
             val subtitles = ArrayList<Rendition>()
@@ -137,10 +146,10 @@ sealed class HlsPlaylist {
             for (line in lines) {
                 when {
                     line.startsWith("#EXT-X-STREAM-INF:") -> pending = attributes(line.substringAfter(':'))
-                    line.startsWith("#EXT-X-I-FRAME-STREAM-INF:") -> attributes(line.substringAfter(':'))["URI"]?.let { related += budget.resolve(base, it) }
+                    line.startsWith("#EXT-X-I-FRAME-STREAM-INF:") -> attributes(line.substringAfter(':'))["URI"]?.let { related += budget.resolve(it) }
                     line.startsWith("#EXT-X-MEDIA:") -> {
                         val a = attributes(line.substringAfter(':'))
-                        val rendition = Rendition(a["GROUP-ID"].orEmpty(), a["NAME"].orEmpty(), a["LANGUAGE"], a["URI"]?.let { budget.resolve(base, it) },
+                        val rendition = Rendition(a["GROUP-ID"].orEmpty(), a["NAME"].orEmpty(), a["LANGUAGE"], a["URI"]?.let { budget.resolve(it) },
                             a["DEFAULT"] == "YES")
                         when (a["TYPE"]) {
                             "AUDIO" -> audio += rendition
@@ -151,7 +160,7 @@ sealed class HlsPlaylist {
                     line.startsWith("#") -> Unit
                     pending != null -> {
                         val a = pending
-                        variants += Variant(budget.resolve(base, line), a["BANDWIDTH"]?.toLongOrNull() ?: 0, a["RESOLUTION"], a["CODECS"], a["AUDIO"],
+                        variants += Variant(budget.resolve(line), a["BANDWIDTH"]?.toLongOrNull() ?: 0, a["RESOLUTION"], a["CODECS"], a["AUDIO"],
                             a["AVERAGE-BANDWIDTH"]?.toLongOrNull() ?: 0)
                         pending = null
                     }
@@ -161,7 +170,7 @@ sealed class HlsPlaylist {
             return Master(variants.sortedByDescending { it.bandwidth }, audio, subtitles, related)
         }
 
-        private fun media(lines: List<String>, base: String, budget: Budget): Media {
+        private fun media(lines: List<String>, budget: Budget): Media {
             val segments = ArrayList<Segment>()
             var sequence = 0L
             var targetDuration = 0.0
@@ -183,16 +192,16 @@ sealed class HlsPlaylist {
                     line.startsWith("#EXT-X-KEY:") -> {
                         val a = attributes(line.substringAfter(':'))
                         val method = a["METHOD"] ?: "NONE"
-                        key = if (method == "NONE") null else Key(method, a["URI"]?.let { budget.resolve(base, it) }, a["IV"]?.let(::hex), a["KEYFORMAT"])
+                        key = if (method == "NONE") null else Key(method, a["URI"]?.let { budget.resolve(it) }, a["IV"]?.let(::hex), a["KEYFORMAT"])
                     }
                     line.startsWith("#EXT-X-MAP:") -> {
                         val a = attributes(line.substringAfter(':'))
-                        map = a["URI"]?.let { InitSection(budget.resolve(base, it), a["BYTERANGE"]?.let { r -> byteRange(r, 0) }, key) }
+                        map = a["URI"]?.let { InitSection(budget.resolve(it), a["BYTERANGE"]?.let { r -> byteRange(r, 0) }, key) }
                     }
                     line.startsWith("#") -> Unit
                     else -> {
                         // `#EXT-X-BYTERANGE` 에 시작이 없으면 앞 조각(같은 파일 — RFC 8216 이 그렇게 정한다)의 끝에서 잇는다(위의 byteRange).
-                        segments += Segment(budget.resolve(base, line), duration ?: 0.0, range, key, sequence + segments.size, map, discontinuity)
+                        segments += Segment(budget.resolve(line), duration ?: 0.0, range, key, sequence + segments.size, map, discontinuity)
                         nextOffset = range?.let { it.offset + it.length } ?: 0L
                         duration = null
                         range = null
@@ -203,10 +212,15 @@ sealed class HlsPlaylist {
             return Media(segments, ended, targetDuration)
         }
 
-        /** `length[@offset]` — offset 이 없으면 [continueFrom](앞 조각의 끝). */
+        /**
+         * `length[@offset]` — offset 이 없으면 [continueFrom](앞 조각의 끝). 수가 아니면 null(범위 없음 — 예전부터). 음수거나 끝(offset +
+         * length)이 Long 을 넘으면 [Invalid] — 그대로 내주면 받는 쪽의 범위 셈(`Range` 머리·잘라 읽기)이 런타임 예외를 던지고, '범위 없음' 으로
+         * 읽으면 파일 전체를 그 조각으로 이어 붙여 틀린 바이트가 조용히 '다 받음' 이 된다.
+         */
         private fun byteRange(text: String, continueFrom: Long): ByteRange? {
             val length = text.substringBefore('@').trim().toLongOrNull() ?: return null
             val offset = if ('@' in text) text.substringAfter('@').trim().toLongOrNull() ?: return null else continueFrom
+            if (length < 0 || offset < 0 || offset > Long.MAX_VALUE - length) throw Invalid("BYTERANGE 가 틀리다")
             return ByteRange(length, offset)
         }
 
@@ -244,6 +258,6 @@ sealed class HlsPlaylist {
         }
 
         /** [ref] 를 [base] 에 대어 푼다([UriRefs] — RFC 3986). 빈칸은 `%20` 으로(재생목록에 날것으로 적힌 이름이 있다). */
-        internal fun resolve(base: String, ref: String): String = UriRefs.resolve(base, ref.replace(" ", "%20"))
+        internal fun resolve(base: UriRefs.Base, ref: String): String = base.resolve(ref.replace(" ", "%20"))
     }
 }

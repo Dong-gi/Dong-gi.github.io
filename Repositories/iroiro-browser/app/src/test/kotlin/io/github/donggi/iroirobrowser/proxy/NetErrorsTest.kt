@@ -57,6 +57,21 @@ class NetErrorsTest {
     }
 
     @Test
+    fun 중계의_표는_표마다_까닭을_가른다() {
+        // 예전에는 표가 있기만 하면 '프록시를 정하지 않았거나 닿지 못합니다' 였다 — 시간 초과·계정 거절·중계 자신의 일에는 틀린 글이다.
+        assertEquals("HTTP 404", NetErrors.describeStatus(404, null))
+        for (path in listOf("not-configured", "upstream-unreachable", "upstream-closed", "upstream-status-403", "something-new")) {
+            assertEquals(NetErrors.RELAY_BLOCKED, NetErrors.describeStatus(502, path), path)
+        }
+        assertEquals("응답이 없습니다(시간 초과)", NetErrors.describeStatus(502, "upstream-timeout"))
+        assertEquals("프록시가 계정을 받지 않았습니다", NetErrors.describeStatus(502, "upstream-auth"))
+        assertEquals("이 기기 안의 주소는 받지 않습니다", NetErrors.describeStatus(403, "loopback-blocked"))
+        for (own in listOf("relay-error", "busy", "bad-request", "unsupported-target", "head-too-large", "upstream-head-too-large")) {
+            assertEquals("앱 안의 중계가 이 요청을 처리하지 못했습니다", NetErrors.describeStatus(502, own), own)
+        }
+    }
+
+    @Test
     fun 이_앱이_적은_까닭은_그대로() {
         assertEquals("받다가 끊겼습니다", NetErrors.describe(IOException("받다가 끊겼습니다")))
         assertEquals("프록시가 준비되지 않았습니다", NetErrors.describe(IOException("프록시가 준비되지 않았습니다")))

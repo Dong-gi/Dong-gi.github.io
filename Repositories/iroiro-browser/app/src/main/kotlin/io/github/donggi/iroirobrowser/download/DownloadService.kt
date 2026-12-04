@@ -26,14 +26,16 @@ class DownloadService : Service() {
     /** 마지막으로 받은 시작 요청의 번호. 0 이면 아직 하나도 받지 못했다([refresh] 가 멈추지 않는다). */
     private var lastStartId = 0
 
+    /** 지금 포그라운드에 서 있는가 — 시스템이 내주지 않았거나([goForeground]) 시간 제한으로 내려왔으면([onTimeout]) 거짓. 그동안은 받는 중 알림을 띄우지 않는다. */
+    private var foreground = false
+
     private val listener = DownloadCenter.Listener { item ->
         if (item != null) {
             if (item.isActive) {
                 // 이어받기를 눌렀다 — 멈춤 알림을 거둔다.
                 if (notified.remove(item.id) != null) getSystemService(NotificationManager::class.java).cancel(FINISHED_BASE + item.id.toInt())
-            } else if (notified[item.id] != item.status) {
-                notified[item.id] = item.status
-                notifyFinished(item)
+            } else {
+                announce(item)
             }
         }
         refresh()
@@ -44,6 +46,16 @@ class DownloadService : Service() {
         center = WebApp.of(this).downloads
         ensureChannels(this)
         center.addListener(listener)
+        // 이 서비스가 뜨기 전에 끝난 것(수십 ms 에 끝나는 `data:`·작은 파일 — 그 소식은 듣는 이 없이 지나갔다)을 여기서 알린다.
+        center.items().filter { !it.isActive && it.unannounced }.forEach { announce(it) }
+    }
+
+    /** 끝난 것(다 받음·멈춤·실패)을 한 번 알린다. */
+    private fun announce(item: DownloadCenter.Item) {
+        item.unannounced = false
+        if (notified[item.id] == item.status) return
+        notified[item.id] = item.status
+        notifyFinished(item)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -51,7 +63,7 @@ class DownloadService : Service() {
         // `startForeground` 를 기다리고, 그 전에 서비스가 내려가면 앱을 죽인다(ForegroundServiceDidNotStartInTimeException). 처음 한 번만
         // 서면 [refresh] 가 포그라운드를 내린 뒤에 온 새 요청은 서지 않은 채 남는다.
         lastStartId = startId
-        startForeground(ONGOING_ID, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        goForeground()
         val target = intent?.getLongExtra(EXTRA_ID, -1)?.let { center.find(it) }
         when (intent?.action) {
             ACTION_RESUME -> target?.let { center.resume(it) }
@@ -63,10 +75,28 @@ class DownloadService : Service() {
         return START_NOT_STICKY
     }
 
+    /**
+     * 포그라운드에 선다. 시스템이 내주지 않으면(`ForegroundServiceStartNotAllowedException` — `dataSync` 의 하루 시간을 다 쓴 뒤 알림의
+     * '이어받기'·'일시 정지' 를 눌렀다, 뒤에서 시작하기 제한) **던지게 두지 않는다** — 여기서 나가면 앱이 죽는다. 받기는 일꾼에서 그대로 돈다
+     * ([ensureRunning] 과 같은 판단 — 그동안 프로세스가 죽으면 '멈춤' 으로 돌아와 이어받는다). 테더 서비스와 같은 그물이다.
+     */
+    private fun goForeground() {
+        foreground = try {
+            startForeground(ONGOING_ID, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            true
+        } catch (e: IllegalStateException) {
+            false
+        }
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15 이상: dataSync 는 하루 6시간까지다. 넘으면 시스템이 부른다 — 받던 것은 멈춰 두고(이어받을 수 있게) 나간다.
-        center.items().filter { it.isActive }.forEach { center.pause(it) }
-        stopSelf()
+        // Android 15 이상: dataSync 는 하루 6시간까지다. 넘으면 시스템이 부른다 — 받던 것은 멈춰 두고(이어받을 수 있게) **포그라운드에서
+        // 내려온다**(몇 초 안에 내려오지 않으면 시스템이 앱을 죽인다). 서비스는 받던 것이 멈출 때까지 남긴다([refresh] 가 멈춘다) — 여기서 곧바로
+        // 내리면 듣는 이가 없어 '멈춤' 알림(이어받기 단추)이 뜨지 않는다. 까닭도 사용자가 멈춘 것과 가른다.
+        center.items().filter { it.isActive }.forEach { center.pause(it, DownloadCenter.PAUSED_BY_TIME_LIMIT) }
+        foreground = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        refresh()
     }
 
     override fun onDestroy() {
@@ -87,7 +117,8 @@ class DownloadService : Service() {
             stopSelf(lastStartId)
             return
         }
-        getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing())
+        // 포그라운드에 서지 못했으면 받는 중 알림을 띄우지 않는다 — 포그라운드의 알림이 아니면 서비스·프로세스가 내려가도 남는다(멈춘 진행 막대).
+        if (foreground) getSystemService(NotificationManager::class.java).notify(ONGOING_ID, ongoing())
     }
 
     /**
@@ -224,6 +255,14 @@ class DownloadService : Service() {
 
         /** 여럿을 받을 때 알림에 보이는 줄의 수. */
         private const val MAX_LINES = 5
+
+        /**
+         * 끝난 것의 알림(멈춤·실패·다 받음)을 거둔다 — 이어받거나 목록에서 뺄 때([DownloadCenter]). 그 알림을 띄운 서비스는 이미 내려갔을 수
+         * 있어(받는 것이 없으면 스스로 멈춘다) 서비스 밖에서 부른다.
+         */
+        fun dismissFinished(context: Context, id: Long) {
+            context.getSystemService(NotificationManager::class.java).cancel(FINISHED_BASE + id.toInt())
+        }
 
         fun ensureRunning(context: Context) {
             try {

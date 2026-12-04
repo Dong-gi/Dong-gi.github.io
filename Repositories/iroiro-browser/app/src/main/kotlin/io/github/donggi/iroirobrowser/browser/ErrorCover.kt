@@ -164,6 +164,7 @@ class ErrorCover(private val activity: Activity, private val actions: Actions) {
         Reason.PROXY_REFUSED -> verdict.port?.let { activity.getString(R.string.cover_proxy_refused_port, it) }
             ?: activity.getString(R.string.cover_proxy_refused)
         Reason.RELAY -> activity.getString(R.string.cover_relay)
+        Reason.RELAY_ERROR -> activity.getString(R.string.relay_page_other)
         Reason.NAME_NOT_RESOLVED -> activity.getString(R.string.cover_name, hostName)
         Reason.OFFLINE -> activity.getString(R.string.cover_offline)
         Reason.TIMEOUT -> activity.getString(R.string.cover_timeout)

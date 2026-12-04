@@ -19,7 +19,9 @@ import java.util.concurrent.RejectedExecutionException
  *
  * **내려받기와 같은 길**로 묻는다 — 앱의 HTTP, 길은 [NetworkPath.httpRoute](중계, 예외 규칙에 든 사설망 주소는 바로 — 홉마다. 프록시를 켰는데
  * 중계가 없으면 묻지 않는다, 직접 나가지 않는다),
- * 머리는 내려받기와 같은 [HopHeaders.fromPage] — 쪽의 User-Agent·Referer(홉마다 쪽에서 짓는다)·그 주소의 쿠키. 내려받기의 일꾼과 따로 돌고(받는
+ * 머리는 내려받기와 같은 [HopHeaders.fromPage] — 쪽의 User-Agent·Referer(홉마다 쪽에서 짓는다)·쿠키. **쿠키는 묻는 것마다 다르다**: 크기
+ * ([size] — 사용자가 그 미디어를 골라 받기 확인 창이 뜰 때 묻는다)는 내려받기처럼 그 주소의 쿠키를 싣고, 재생목록([playlist] — 쪽이 요청하기만 하면 저절로 돈다)은
+ * 그 미디어를 찾은 쪽과 호스트가 같거나 한쪽이 다른 쪽의 하위 이름인 홉에만 싣고 받는다([cookiesFor]). 내려받기의 일꾼과 따로 돌고(받는
  * 중에도 바로 답한다) 다시 해 보지 않으며 시간 제한도 짧다 — 답이 없으면 '모름' 일 뿐이다.
  */
 class MediaProbe(private val network: NetworkPath) {

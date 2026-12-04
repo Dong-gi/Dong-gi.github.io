@@ -15,6 +15,7 @@ import android.view.WindowInsetsController
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import io.github.donggi.iroirobrowser.R
 
 /** 화면 몇 개가 함께 쓰는 작은 도구. 플랫폼 뷰만 쓴다(새 의존 없이 — 이 앱의 의존은 androidx.webkit 하나다). */
@@ -111,6 +112,21 @@ object Ui {
      * (`AddressSuggestions.clipHasLink`). 브라우저 화면과 북마크·방문 기록 화면이 함께 쓴다. 복사했다는 알림은 시스템이 띄운다(토스트를 따로 두지 않는다).
      */
     fun copyLink(context: Context, url: String) {
-        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(url, url))
+        // 주소는 쪽이 정한 글이다 — 아주 긴 것(`data:` 고리)을 클립보드에 넘기면 바인더의 한도를 넘어 런타임 예외로 앱이 죽는다([canHandOff]).
+        val copied = canHandOff(url) && try {
+            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(url, url))
+            true
+        } catch (e: RuntimeException) {
+            false
+        }
+        if (!copied) Toast.makeText(context, R.string.url_too_long, Toast.LENGTH_SHORT).show()
     }
+
+    /**
+     * 다른 앱·클립보드에 넘겨도 되는 주소의 길이(글자). 넘기는 글은 바인더 한 번에 실리고(프로세스마다 1 MB 를 나눠 쓴다) 글자마다 2 바이트,
+     * 공유는 같은 글을 인텐트에 세 번쯤(덧붙임·ClipData·고르는 창의 겉 인텐트), 링크 복사는 두 번(이름표·내용) 싣는다 — 32 K 글자면 200 KB 안쪽이다.
+     */
+    const val MAX_HANDOFF_URL = 32 * 1024
+
+    fun canHandOff(url: String): Boolean = url.length <= MAX_HANDOFF_URL
 }

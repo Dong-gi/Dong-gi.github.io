@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * **쓰기가 밀리면 버린다**(받은 만큼만): 아직 쓰지 못한 바이트가 [MAX_PENDING] 을 넘으면 초기 조각이 아닌 덩이는 버리고 [dropped] 에 센다 — 대기열에
  * 끝이 없으면 쪽이 디스크보다 빨리 넣을 때 메모리가 바닥난다. 초기 조각은 버리지 않는다(버리면 뒤 조각들이 앞
- * 화질의 초기 조각으로 읽혀 깨진다).
+ * 화질의 초기 조각으로 읽혀 깨진다) — 다만 그것도 [MAX_PENDING_INIT] 까지만이다(초기 조각 꼴은 쪽이 지을 수 있다).
  *
  * **영상마다**(MediaSource — 같은 사이트 안에서 다음 영상으로 가면 새 것이다) 처음 잡힌 때와 그때의 페이지 제목을 적는다([Clip]). 저장할 때
  * 고르고 그 제목이 이름이 된다. 막대에는 저장하면 담길 크기를
@@ -118,19 +118,25 @@ class CaptureSession(
 
     /** 버퍼가 생겼다. [title] 은 지금 페이지의 제목 — 그 영상이 처음 잡힌 때의 것으로 남는다(저장할 이름). */
     fun addBuffer(frame: String, ms: Int, sb: Int, mime: String, title: String) {
+        // 버퍼의 수·MIME·제목은 쪽이 정한다 — 끝없이 만들거나 아주 긴 글을 주면 장부와 1초마다 다시 적는 meta.json 이 끝없이 는다. 상한을 넘은
+        // 버퍼는 받지 않는다(그 덩이는 '모르는 버퍼' 로 버려진다).
+        if (!admits(buffers.size, buffers.containsKey(sb))) return
         val key = "$frame:$ms"
-        clips.putIfAbsent(key, Clip(key, title, System.currentTimeMillis()))
-        if (buffers.putIfAbsent(sb, Buffer(sb, key, mime, File(dir, "sb-$sb.bin"))) == null) execute { saveMeta() }
+        clips.putIfAbsent(key, Clip(key, title.take(MAX_TITLE), System.currentTimeMillis()))
+        if (buffers.putIfAbsent(sb, Buffer(sb, key, mime.take(MAX_MIME), File(dir, "sb-$sb.bin"))) == null) execute { saveMeta() }
     }
 
     fun changeType(sb: Int, mime: String) {
         buffers[sb]?.let { b ->
             execute {
-                b.mime = mime
+                b.mime = mime.take(MAX_MIME)
                 b.lastInit = null
             }
         }
     }
+
+    /** 지금 저장할 수 있는가 — 담긴 것이 있고 DRM 이 아니다(막대의 '저장' 이 보이는 조건). */
+    val canSave: Boolean get() = !drm && savables().isNotEmpty()
 
     /**
      * 덩이 하나를 쓰기에 넘긴다(메인 스레드). 쓰기가 [MAX_PENDING] 넘게 밀렸으면 초기 조각이 아닌 것은 버린다 — 이번에 처음 버리기 시작했으면
@@ -147,10 +153,18 @@ class CaptureSession(
             dropped += length
             return first
         }
-        if (pending.get() + length > MAX_PENDING) {
+        if (!buffers.containsKey(sb)) {
+            // 받지 않은 버퍼([MAX_BUFFERS] 를 넘었다)의 덩이 — 말없이 버리지 않고 버린 크기에 센다(처음이면 알린다).
+            val first = dropped == 0L
+            dropped += length
+            return first
+        }
+        val waiting = pending.get()
+        if (waiting + length > MAX_PENDING) {
             val b = buffers[sb]
             val init = b != null && b.needsInit && MseSegments.initLength(b.mime, data, offset) > 0
-            if (!init) {
+            // 초기 조각도 [MAX_PENDING_INIT] 까지만 — 초기 조각 꼴은 쪽이 지을 수 있다([accepts]).
+            if (!accepts(waiting, length, init)) {
                 val first = dropped == 0L
                 dropped += length
                 return first
@@ -347,6 +361,29 @@ class CaptureSession(
     companion object {
         /** 쓰지 못하고 기다리는 바이트의 상한 — 넘으면 버린다(머리말). */
         const val MAX_PENDING = 48L * 1024 * 1024
+
+        /**
+         * 초기 조각이 든 덩이는 [MAX_PENDING] 을 넘겨도 받되 여기까지만. 끝이 없으면 덩이마다 초기 조각 꼴(8 바이트짜리 `moov` 상자)을 앞에 붙이는
+         * 쪽이 쓰기 대기열을 끝없이 늘려 메모리가 바닥난다. 진짜 초기 조각은 수십 KB 다.
+         */
+        const val MAX_PENDING_INIT = MAX_PENDING + 16L * 1024 * 1024
+
+        /** 한 가로채기가 쥐는 버퍼(SourceBuffer)의 수 — 영상 하나에 둘쯤이라 수백 편을 이어 봐도 닿지 않는다. */
+        const val MAX_BUFFERS = 1024
+
+        /** 버퍼의 MIME·영상의 제목으로 쥐는 글자 수(쪽이 정한 글이다 — 제목은 저장할 이름이 된다). */
+        const val MAX_MIME = 256
+        const val MAX_TITLE = 300
+
+        /**
+         * 덩이를 쓰기에 넘길까 — [pending] 은 아직 쓰지 못한 바이트, [length] 는 이 덩이, [init] 은 덩이의 앞이 초기 조각인가. [MAX_PENDING] 안이면
+         * 받고, 넘으면 초기 조각이 든 덩이만 [MAX_PENDING_INIT] 까지 받는다.
+         */
+        internal fun accepts(pending: Long, length: Long, init: Boolean): Boolean =
+            pending + length <= MAX_PENDING || (init && pending + length <= MAX_PENDING_INIT)
+
+        /** 버퍼를 새로 받을까 — 이미 아는 버퍼([known])는 늘 받고, 새 버퍼는 [MAX_BUFFERS] 까지. */
+        internal fun admits(count: Int, known: Boolean): Boolean = known || count < MAX_BUFFERS
 
         private const val META_MS = 1_000L
         private const val KIND = "capture"

@@ -109,6 +109,41 @@ class PageErrorsTest {
     }
 
     @Test
+    fun 중계_자신의_일과_시간_초과는_프록시에_닿지_못함이_아니다() {
+        // 중계가 스스로 처리하지 못한 요청(뜻밖의 예외·자리 없음·받지 않는 꼴·너무 큰 머리)은 '프록시 서버에 닿지 못했습니다' 가 아니다 — 길이
+        // 망가져 있어도 그 까닭은 중계다.
+        for (own in listOf("relay-error", "busy", "bad-request", "unsupported-target", "head-too-large", "upstream-head-too-large")) {
+            assertEquals(Reason.RELAY_ERROR, reason(Source.Relay(own, 502), "http://example.com/"), own)
+            assertEquals(Reason.RELAY_ERROR, reason(Source.Relay(own, 502), "http://example.com/", phase = Phase.UNREACHABLE), own)
+        }
+        // 원격이 시간 안에 답하지 않았다 — 길이 멀쩡하면 시간 초과, 길이 망가졌으면 길의 까닭(WebView 의 시간 초과와 같게).
+        assertEquals(Reason.TIMEOUT, reason(Source.Relay("upstream-timeout", 502), "http://example.com/"))
+        assertEquals(Reason.PROXY_UNREACHABLE, reason(Source.Relay("upstream-timeout", 502), "http://example.com/", phase = Phase.UNREACHABLE))
+        assertEquals(Reason.PROXY_AUTH, reason(Source.Relay("upstream-timeout", 502), "http://example.com/", phase = Phase.AUTH_REJECTED))
+    }
+
+    @Test
+    fun 사이트가_단_프록시의_머리는_믿지_않는다() {
+        val made = setOf("not-configured")
+        fun answer(url: String, relay: String?, squid: String? = null, configured: Boolean = true) =
+            PageErrors.proxyAnswer(url, 502, relay, squid, configured) { it in made }
+        // 중계가 방금 그 까닭으로 답했을 때만 중계의 표를 믿는다 — 사이트가 502 에 `X-Iroiro-Relay: upstream-auth` 를 달아도 덮개가 뜨지 않는다.
+        assertEquals(Source.Relay("not-configured", 502), answer("http://example.com/", "not-configured"))
+        assertNull(answer("http://example.com/", "upstream-auth"))
+        assertNull(answer("http://example.com/", ""))
+        // https 에는 프록시가 만든 응답이 오지 않는다(터널 실패는 연결 오류다) — 중계가 그 까닭으로 답한 직후여도, Squid 의 머리여도.
+        assertNull(answer("https://example.com/", "not-configured"))
+        assertNull(answer("https://example.com/", null, "ERR_ACCESS_DENIED 0"))
+        assertNull(answer("about:blank", "not-configured"))
+        // 프록시 서버의 머리는 프록시를 정해 켠 동안의 http 주소에서만.
+        assertEquals(Source.Proxy("ERR_DNS_FAIL 0", 502), answer("HTTP://example.com/", null, "ERR_DNS_FAIL 0"))
+        assertNull(answer("http://example.com/", null, "ERR_DNS_FAIL 0", configured = false))
+        // 꾸민 중계의 표 옆에 진짜일 수 있는 Squid 의 머리가 있으면 그것으로 읽는다.
+        assertEquals(Source.Proxy("ERR_READ_TIMEOUT 0", 502), answer("http://example.com/", "upstream-auth", "ERR_READ_TIMEOUT 0"))
+        assertNull(answer("http://example.com/", null))
+    }
+
+    @Test
     fun 프록시_서버의_오류_쪽() {
         assertEquals(Reason.NAME_NOT_RESOLVED, reason(Source.Proxy("ERR_DNS_FAIL 0", 503), "http://nowhere.example/"))
         assertEquals(Reason.PROXY_REFUSED, reason(Source.Proxy("ERR_ACCESS_DENIED 0", 403), "http://example.com/"))

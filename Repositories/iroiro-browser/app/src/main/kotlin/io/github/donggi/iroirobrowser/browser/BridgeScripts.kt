@@ -421,10 +421,14 @@ object BridgeScripts {
     });
   }
   // 문서가 떠난다(다른 페이지로·틀이 빠진다·뒤로 가기 캐시) — 재생 중이었으면 끝났다고 알린다. 캐시에서 돌아오면 다시 본다.
-  addEventListener('pagehide', function () {
+  addEventListener('pagehide', function (e) {
     clearInterval(mediaTimer);
     mediaTimer = 0;
     if (mediaLast) { mediaLast = ''; send({ op: 'media', audible: false, video: false }); }
+    // 이 문서에서 하던 녹화는 문서와 함께 끝난다(MediaRecorder 의 stop 사건은 떠난 문서에 오지 않는다) — 앱에 알려 받은 데까지 저장하게 한다.
+    // 주 틀이 바뀌면 앱이 새 문서의 인사로도 알지만, 하위 틀만 바뀌거나 빠지면 이 알림뿐이다(없으면 '녹화 중' 이 끝나지 않는다).
+    // 쪽이 지어 낸 사건(dispatchEvent)에는 끝내지 않는다 — 문서는 그대로라 녹화기는 계속 도는데 앱만 끝낸 것으로 알게 된다.
+    if (e && e.isTrusted) recs.forEach(function (rec, id) { send({ op: 'rec-error', id: id, why: 'pagehide' }); });
   }, true);
   addEventListener('pageshow', function (e) { if (e.persisted) mediaReport(true); }, true);
 
@@ -572,12 +576,16 @@ object BridgeScripts {
     try { if (o instanceof Blob) kept.set(u, { b: o, t: Date.now(), gone: 0 }); } catch (e) {}
     return u;
   };
+  // 거둔 주소의 Blob 은 2분 뒤에 놓는다 — 앱이 청할 때만 치우면(앞 판) 주소를 만들고 거두기를 되풀이하는 쪽에서 Blob 이 끝없이 쌓인다.
+  // 거둘 때도 치운다(1분에 한 번까지).
+  var pruned = Date.now();
   URL.revokeObjectURL = function (u) {
-    try { var k = kept.get(u); if (k) k.gone = Date.now(); } catch (e) {}
+    try { var k = kept.get(u); if (k) k.gone = Date.now(); if (Date.now() - pruned > 60000) prune(); } catch (e) {}
     return revoke.apply(this, arguments);
   };
   function prune() {
     var now = Date.now();
+    pruned = now;
     kept.forEach(function (v, k) { if (v.gone && now - v.gone > 120000) kept.delete(k); });
   }
   var port = null;

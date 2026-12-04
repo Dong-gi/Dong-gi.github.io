@@ -436,7 +436,9 @@ class BrowserActivity : Activity(), PageHost {
             val bridge = tab.bridge ?: continue
             when {
                 bridge.recording != null -> bridge.stopRecording(save)
-                save -> bridge.endCapture()?.let { saveCaptureSession(tab, it, null, audioOnly = false) }
+                // 담긴 것이 없는 가로채기(아직 기다리는 중·DRM)는 '저장' 을 듣지 않고 그대로 받는다 — 막대에도 그때는 저장 단추가 없다. 끝내면 빈
+                // 저장 일이 내려받기 목록에 실패로 남고 '저장 중' 이라고 알렸다.
+                save -> if (bridge.capture?.canSave == true) bridge.endCapture()?.let { saveCaptureSession(tab, it, null, audioOnly = false) }
                 else -> bridge.endCapture()?.let {
                     it.discard()
                     CaptureRegistry.release(it.dir)
@@ -725,6 +727,10 @@ class BrowserActivity : Activity(), PageHost {
     private fun rebuildUi() {
         hideCustomView()
         val typed = if (address.hasFocus()) address.text.toString() else null
+        val selection = address.selectionStart to address.selectionEnd
+        // 막대를 밀다가 빌려 둔 이웃 탭의 WebView 를 돌려준다 — 두면 버리는 옛 화면에 붙어 깨어 있는 채로 남는다.
+        releasePeek()
+        swipeNeighbor = null
         buildUi()
         render(network.state)
         current?.let { select(it) }
@@ -732,6 +738,9 @@ class BrowserActivity : Activity(), PageHost {
         typed?.let {
             address.requestFocus()
             address.setText(it)
+            // 치던 자리(고른 범위)로 — setText 는 커서를 맨 앞에 둔다(이어서 치면 글이 앞에 끼어든다).
+            val end = address.text.length
+            address.setSelection(selection.first.coerceIn(0, end), selection.second.coerceIn(0, end))
         }
         // 새로 지은 막대·줄들을 전체 화면의 지금 상태에 맞춘다(보이던 막대는 그대로 보인다).
         applyFullscreen(rebuilt = true)
@@ -752,6 +761,12 @@ class BrowserActivity : Activity(), PageHost {
             address.hasFocus() -> {
                 address.clearFocus()
                 showUrl()
+            }
+            // 커밋되지 않은 오류의 덮개(인증서 오류 — 그 아래에 앞 쪽이 그대로 있다)면 덮개만 걷는다(✕ 와 같다). WebView 에 뒤로 가라고 하면 그
+            // 앞 쪽을 건너뛰고, 돌아갈 곳이 없으면 덮개를 둔 채 앱이 뒤로 갔다.
+            tab?.coversLivePage == true && errorCover.isShowing -> {
+                trace("cover back tab=${tab.id}")
+                coverActions.dismiss()
             }
             tab?.webView?.canGoBack() == true -> tab.webView?.goBack()
             tab?.openerId != null && tabs.size > 1 -> settleCaptures(listOf(tab), ask = true) { closeTab(tab) }
@@ -1471,8 +1486,9 @@ class BrowserActivity : Activity(), PageHost {
                     }
                 }
             })
-            setOnEditorActionListener { _, _, _ ->
-                current?.webView?.findNext(true)
+            setOnEditorActionListener { _, _, event ->
+                // 하드웨어 자판의 Enter 는 누를 때와 뗄 때 두 번 온다(TextView 가 둘 다 넘긴다) — 누를 때만 찾는다(자판의 찾기 키는 event 가 없다).
+                if (event == null || event.action == KeyEvent.ACTION_DOWN) current?.webView?.findNext(true)
                 true
             }
         }
@@ -1662,7 +1678,7 @@ class BrowserActivity : Activity(), PageHost {
     /** 녹화·가로채기를 저장으로 넘긴다 — 그 폴더는 '남은 것' 이 아니다(저장 일이 끝나면 지운다). */
     private fun saveRemux(name: String, dir: File, job: () -> DownloadCenter.RemuxJob) {
         CaptureRegistry.claim(dir)
-        app.downloads.enqueueRemux(name, job)
+        app.downloads.enqueueRemux(name, job, dir)
     }
 
     /**
@@ -1722,8 +1738,11 @@ class BrowserActivity : Activity(), PageHost {
             return
         }
         if (!ask) {
-            trace("capture closed by page — saved")
-            Toast.makeText(this, R.string.capture_saved_on_close, Toast.LENGTH_LONG).show()
+            // 담긴 것이 있을 때만 '저장합니다' 라고 알린다 — 빈 가로채기·한 덩이도 받지 못한 녹화는 닫기가 그냥 버린다.
+            if (busy.any { it.bridge?.hasSavable == true }) {
+                trace("capture closed by page — saved")
+                Toast.makeText(this, R.string.capture_saved_on_close, Toast.LENGTH_LONG).show()
+            }
             close()
             return
         }
@@ -2098,20 +2117,39 @@ class BrowserActivity : Activity(), PageHost {
         startActivityForResult(Intent(this, LibraryActivity::class.java).putExtra(LibraryActivity.EXTRA_MODE, mode), REQ_LIBRARY)
     }
 
+    /**
+     * 주소를 다른 앱에 넘긴다(공유). 주소는 쪽이 정한 글이다 — 수십만 글자짜리(`data:` 고리, `pushState` 로 지은 주소)를 인텐트에 실으면 바인더의
+     * 한도를 넘어 `startActivity` 가 런타임 예외(TransactionTooLargeException 을 싼 것)를 던지고 앱이 죽는다. 넘길 수 있는 길이만 넘기고
+     * ([Ui.canHandOff]) 띄우다 난 런타임 예외는 모두 잡는다.
+     */
     private fun share(url: String) {
+        if (!Ui.canHandOff(url)) {
+            Toast.makeText(this, R.string.url_too_long, Toast.LENGTH_SHORT).show()
+            return
+        }
         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
-        startActivity(Intent.createChooser(send, null))
+        try {
+            startActivity(Intent.createChooser(send, null))
+        } catch (e: RuntimeException) {
+            Toast.makeText(this, R.string.no_app, Toast.LENGTH_SHORT).show()
+        }
     }
 
     /** 다른 브라우저로 — **프록시를 거치지 않는다**. 구글 로그인처럼 WebView 에서 막히는 쪽을 위한 것. 먼저 묻는다. */
     private fun openOutside(url: String) {
+        // 아주 긴 주소는 넘기지 못한다([share] 의 머리말 — http 주소도 `pushState` 로 수백만 글자가 된다).
+        if (!Ui.canHandOff(url)) {
+            Toast.makeText(this, R.string.url_too_long, Toast.LENGTH_SHORT).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.open_outside)
             .setMessage(R.string.open_outside_warning)
             .setPositiveButton(R.string.open) { _, _ ->
                 try {
                     startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW, Uri.parse(url)), null))
-                } catch (e: ActivityNotFoundException) {
+                } catch (e: RuntimeException) {
+                    // 받을 앱이 없다(ActivityNotFoundException)만이 아니다 — 띄우다 난 런타임 예외는 모두 여기서 끝낸다(잡지 않으면 앱이 죽는다).
                     Toast.makeText(this, R.string.no_app, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -2269,6 +2307,8 @@ class BrowserActivity : Activity(), PageHost {
     }
 
     private fun select(tab: Tab) {
+        // 전체 화면 영상은 지금 탭의 것이다 — 다른 탭으로 가면 걷는다(쪽이 연 새 창·알림의 '원래 페이지 열기' — 두면 앞 탭의 영상 뷰가 새 탭을 덮는다).
+        if (tab != current) hideCustomView()
         hideFind()
         // 탭을 바꾸면(같은 탭을 다시 붙여도) 고르기는 끝낸다.
         picker.stop()
@@ -2299,8 +2339,8 @@ class BrowserActivity : Activity(), PageHost {
         if (tab.webView == null) {
             tab.webView = createWebView(tab)
             tab.crashed = false
+            // 접어 둔 기록은 실제로 되돌릴 때 놓는다([thaw] — 길을 기다리는 사이 다시 접혀도 남게).
             val state = tab.frozen
-            tab.frozen = null
             when {
                 state != null -> thaw(tab, state)
                 tab.url.isNotEmpty() -> load(tab, tab.url)
@@ -2362,19 +2402,19 @@ class BrowserActivity : Activity(), PageHost {
 
     /** 살아 있는 WebView 가 설정의 수([io.github.donggi.iroirobrowser.proxy.SettingsStore.liveTabs])를 넘으면 가장 오래 안 본 탭부터 접는다(탭마다 수십 MB). */
     private fun trimLiveTabs() {
-        val live = tabs.filter { it.webView != null }
-        val limit = app.settings.liveTabs
-        if (live.size <= limit) return
-        // 녹화·가로채기 중인 탭은 접지 않는다(쪽이 멈추면 받기도 멈춘다).
-        live.filter { it != current && it != bgTab && it.bridge?.let { b -> b.capture != null || b.recording != null } != true }
-            .sortedBy { it.lastShown }.take(live.size - limit).forEach { freeze(it) }
+        // 녹화·가로채기·blob 넘겨받기 중인 탭은 접지 않는다(쪽이 멈추면 받기도 멈춘다). 지금 탭을 연 탭도 — 새 창이 빈 탭이 된다([Tab.toFreeze]).
+        Tab.toFreeze(tabs.filter { it.webView != null }, app.settings.liveTabs, current) { it == bgTab || it.bridge?.holdsPage == true }
+            .forEach { freeze(it) }
     }
 
     /** 탭을 접는다 — 뒤로·앞으로 기록을 메모리에 두고 WebView 를 없앤다. */
     private fun freeze(tab: Tab) {
         val view = tab.webView ?: return
         val state = Bundle()
-        tab.frozen = if (view.saveState(state) != null) state else null
+        // 되살리기를 기다리는 중(길이 아직 걸리지 않았다 — [thaw])에 다시 접히면 접어 둔 기록을 그대로 둔다 — 아직 아무것도 되돌리지 않은
+        // 빈 WebView 의 것으로 덮으면 뒤로·앞으로 기록을 잃는다. 그 사이 다른 주소를 열라고 했으면(주소창) 예전처럼 덮는다 — 되살릴 때 그 주소를 연다.
+        val awaitingThaw = tab.frozen != null && tab.url == tab.committedUrl
+        if (!awaitingThaw) tab.frozen = if (view.saveState(state) != null) state else null
         detach(view)
         view.destroy()
         tab.webView = null
@@ -2386,6 +2426,9 @@ class BrowserActivity : Activity(), PageHost {
     private fun thaw(tab: Tab, state: Bundle) {
         whenReady {
             val view = tab.webView ?: return@whenReady
+            // 접어 둔 기록은 되돌리는 지금 놓는다 — 그 사이 다른 길로 놓였으면(주소를 새로 열었다·다시 접혔다 되살아나 앞선 차례가 되돌렸다) 그만둔다.
+            if (tab.frozen !== state) return@whenReady
+            tab.frozen = null
             trace("thawed tab=${tab.id}")
             if (view.restoreState(state) == null && tab.url.isNotEmpty()) view.loadUrl(tab.url)
         }
@@ -2407,6 +2450,8 @@ class BrowserActivity : Activity(), PageHost {
         // 녹화·가로채기는 부르는 쪽이 [settleCaptures] 로 먼저 정한다 — 아래의 dispose 는 남은 것을 받은 데까지 저장한다.
         val was = current
         val wasIndex = tabs.indexOf(was)
+        // 지금 탭을 닫는다(쪽의 `window.close`) — 그 탭의 전체 화면 영상을 WebView 를 없애기 전에 걷는다(두면 죽은 쪽의 영상 뷰가 화면을 덮는다).
+        if (was != null && was in closing) hideCustomView()
         if (bgTab != null && bgTab in closing) endBackgroundPlay(pauseMedia = false)
         for (tab in closing) {
             tabs.removeAt(tabs.indexOf(tab))
@@ -2779,6 +2824,8 @@ class BrowserActivity : Activity(), PageHost {
      * 으로 남고, 다음 커밋이 오면 걷힌다(다시 실패하면 새 오류로 바뀐다).
      */
     private fun reloadTab(tab: Tab) {
+        // 그 사이 닫힌 탭이면 그만둔다(메뉴·묻는 창을 띄워 둔 동안 쪽이 `window.close` 로 닫았다) — 아래의 select 가 목록에 없는 탭을 되살린다.
+        if (tab !in tabs) return
         if (picker.tab == tab) picker.stop()
         val error = tab.error?.takeIf { !it.dismissed }
         if (error != null) {
@@ -2920,8 +2967,9 @@ class BrowserActivity : Activity(), PageHost {
         tab.url = url
         tab.committedUrl = url
         tab.progress = 100
-        // 다시 불러온 쪽은 제목이 같으면 WebView 가 제목을 다시 알리지 않는다 — 시작에서 지운 제목을 WebView 에 묻는다.
-        if (tab.title.isBlank()) tab.webView?.title?.takeIf { it.isNotBlank() && it != url }?.let { tab.title = it }
+        // 다시 불러온 쪽은 제목이 같으면 WebView 가 제목을 다시 알리지 않는다 — 시작에서 지운 제목을 WebView 에 묻는다. 오류 쪽의 제목은 묻지
+        // 않는다([onTitle]).
+        if (tab.title.isBlank() && !tab.errorOnUrl) tab.webView?.title?.takeIf { it.isNotBlank() && it != url }?.let { tab.title = it }
         if (tab == current) showUrl()
         renderProgress(tab)
         // 설정의 '사이트별 데이터' 가 데이터가 있을 만한 곳을 알게.
@@ -3229,6 +3277,10 @@ class BrowserActivity : Activity(), PageHost {
 
     override fun onTitle(tab: Tab, title: String) {
         trace("title tab=${tab.id} $title")
+        // 열지 못한 주소 위에 뜬 오류 쪽의 제목(WebView 의 'Webpage not available', 중계·프록시 서버의 오류 쪽)은 그 주소의 쪽 제목이 아니다 — 탭·
+        // 세션·찾은 미디어·방문 기록에 적지 않는다. 이 제목은 '다 열었다' 뒤에 온다(오류 → 다 열었다 → 제목) — 그때는 failedUrl 이 지워져 아래의
+        // 견주기로는 가리지 못하고, 이미 있던 방문 기록 줄의 제목을 덮었다.
+        if (tab.errorOnUrl) return
         tab.title = title
         if (tab == bgTab) syncBackgroundPlay()
         // 찾은 미디어 — 지금 페이지의 제목(제목 없이 찾은 항목에도 채운다).
@@ -3315,6 +3367,8 @@ class BrowserActivity : Activity(), PageHost {
     }
 
     override fun openWindow(opener: Tab, resultMsg: Message): Boolean {
+        // 새 탭을 고르며 살아 있는 탭을 줄여도 연 탭은 접히지 않는다([Tab.toFreeze]) — WebView 는 아래 메시지를 받을 때 연 탭에서 새 창의 내용을
+        // 건네받는다. 그 전에 연 탭의 WebView 가 사라지면 새 창이 빈 탭이 된다(살아 있는 탭 수가 1 이거나 다른 탭이 모두 받는 중일 때 그랬다).
         val tab = newTab(select = true, opener = opener)
         val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
         transport.webView = tab.webView
@@ -3437,7 +3491,12 @@ class BrowserActivity : Activity(), PageHost {
     @Deprecated("플랫폼 Activity 의 결과 받기 — AndroidX 없이")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_FILES) {
-            fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+            // 고르는 앱이 돌려준 주소 가운데 `content:` 만 쪽에 넘긴다 — `file:` 로 이 앱 안의 파일(쿠키·설정)을 가리켜 돌려주면 쪽에 올라간다.
+            // 지금의 고르는 앱(문서 UI·사진 고르기)은 `content:` 만 준다. 남은 것이 없으면 고르지 않은 것으로(null).
+            val picked = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+                ?.filter { it.scheme.equals("content", ignoreCase = true) }
+                ?.takeIf { it.isNotEmpty() }
+            fileCallback?.onReceiveValue(picked?.toTypedArray())
             fileCallback = null
             return
         }

@@ -155,7 +155,7 @@ class BackgroundPlayTest {
         // 탭을 떠날 때 — 떼지 않고 보이지 않게 둔다(떼었다 붙이면 크로미움이 숨김을 알려 재생이 멈춘다).
         assertTrue("it.backstaged = true" in activity)
         // 회의 탭은 접지 않고 이웃 탭 보기에 빌려 가지 않는다.
-        assertTrue("it != current && it != bgTab &&" in activity)
+        assertTrue("{ it == bgTab || it.bridge?.holdsPage == true }" in activity)
         assertTrue("!neighbor.crashed && neighbor != bgTab" in activity)
     }
 

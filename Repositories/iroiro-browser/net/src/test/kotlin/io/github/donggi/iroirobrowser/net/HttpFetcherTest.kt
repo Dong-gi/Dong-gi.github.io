@@ -153,6 +153,35 @@ class HttpFetcherTest {
     }
 
     @Test
+    fun 플랫폼의_런타임_예외는_요청의_실패로_바꾼다() {
+        // 머리 값에 줄바꿈 — 플랫폼의 HTTP 는 IllegalArgumentException 을 던진다(서버가 준 ETag 를 If-Range 로 되돌려 보낼 때 난다). 부른 쪽은
+        // IOException 만 받아 내므로 그대로 나가면 받던 것을 지우거나(받기 일꾼) 앱이 죽는다(살피기 일꾼).
+        val origin = keep(Scripted { ok("x") })
+        val bad = "a" + Char(10) + "b"
+        val failure = assertFailsWith<IOException> {
+            HttpFetcher(DIRECT).get("http://127.0.0.1:${origin.port}/", headersFor = { mapOf("If-Range" to bad) })
+        }
+        assertTrue(failure.cause is IllegalArgumentException, "까닭을 남긴다")
+        assertEquals(emptyList<String>(), origin.startLines.toList(), "아무것도 보내지 않았다")
+        // 몸을 읽는 중의 런타임 예외도(안드로이드의 OkHttp 는 `Content-Length: -2` 의 몸을 읽을 때 던진다) IOException 으로.
+        val broken = object : java.io.InputStream() {
+            override fun read(): Int = throw IllegalArgumentException("byteCount < 0: -2")
+            override fun read(b: ByteArray, off: Int, len: Int): Int = throw IllegalArgumentException("byteCount < 0: -2")
+            override fun close() = throw IllegalStateException("closed")
+        }
+        val guarded = HttpFetcher.Guarded(broken)
+        assertTrue(assertFailsWith<IOException> { guarded.read(ByteArray(8)) }.cause is IllegalArgumentException)
+        assertFailsWith<IOException> { guarded.read() }
+        assertFailsWith<IOException> { guarded.readBytes() }
+        assertFailsWith<IOException> { guarded.close() }
+        // 응답의 몸은 그 감싸개다.
+        HttpFetcher(DIRECT).get("http://127.0.0.1:${origin.port}/").use { r ->
+            assertTrue(r.body is HttpFetcher.Guarded)
+            assertEquals("x", r.body.readBytes().decodeToString())
+        }
+    }
+
+    @Test
     fun http_밖으로는_따르지_않는다() {
         val origin = keep(FakeOrigin())
         assertFailsWith<HttpFetcher.UnsupportedScheme> { HttpFetcher(DIRECT).get("http://127.0.0.1:${origin.port}/ftp") }
@@ -222,7 +251,7 @@ class HttpFetcherTest {
         val loopback = InetAddress.getByName("127.0.0.1")
         val ask = { host: String, site: InetAddress?, port: Int, type: Authenticator.RequestorType ->
             Authenticator.setDefault(auth)
-            Authenticator.requestPasswordAuthentication(host, site, port, "http", "realm", "Basic", null, type)
+            Authenticator.requestPasswordAuthentication(host, site, port, "http", relay.realm, "Basic", null, type)
         }
         assertEquals(relay.sessionUser, ask("localhost", loopback, relay.port, Authenticator.RequestorType.PROXY)?.userName)
         assertEquals(null, ask("localhost", loopback, relay.port + 1, Authenticator.RequestorType.PROXY))

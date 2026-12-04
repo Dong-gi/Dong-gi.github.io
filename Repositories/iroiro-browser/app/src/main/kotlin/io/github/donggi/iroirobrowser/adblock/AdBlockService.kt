@@ -315,10 +315,11 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         try {
             rebuildEngine()
         } finally {
-            // 무엇이 던져도 '짓는 중' 으로 남기지 않는다(남으면 못 받은 목록을 다시 받지 않는다 — retryMissing).
+            // 무엇이 던져도 '짓는 중' 으로 남기지 않는다(남으면 못 받은 목록을 다시 받지 않는다 — retryMissing). 화면에도 알린다 — 던졌을 때
+            // 알리지 않으면 화면은 '짓는 중' 을 본 채로 남는다.
             busy = false
+            notifyChanged()
         }
-        notifyChanged()
     }
 
     private fun rebuildEngine() {

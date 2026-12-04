@@ -14,11 +14,15 @@ object Streams {
     /** 상한을 넘었다 — 몸을 통째로 쥐려다 메모리를 다 쓰지 않게 끊는다. */
     class TooLarge(val limit: Long) : IOException("body larger than $limit bytes")
 
-    /** 끝까지 읽되 [limit] 바이트를 넘으면 [TooLarge](재생목록·열쇠처럼 작아야 할 것). */
-    fun readAll(input: InputStream, limit: Int): ByteArray {
+    /**
+     * 끝까지 읽되 [limit] 바이트를 넘으면 [TooLarge](재생목록·열쇠처럼 작아야 할 것). [each] 는 읽기 전마다 부른다 — 그만두려면 거기서 던진다
+     * (읽기 시간 제한은 읽기 한 번마다라, 그 안쪽으로 조금씩 흘리는 서버는 이 고리를 상한까지 붙잡는다).
+     */
+    fun readAll(input: InputStream, limit: Int, each: () -> Unit = {}): ByteArray {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(16 * 1024)
         while (true) {
+            each()
             val n = input.read(buffer)
             if (n < 0) return out.toByteArray()
             if (out.size().toLong() + n > limit) throw TooLarge(limit.toLong())

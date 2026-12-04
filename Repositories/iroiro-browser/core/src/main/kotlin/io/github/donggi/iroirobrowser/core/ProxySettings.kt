@@ -71,18 +71,34 @@ class ProxySettings(
             }
         }
 
-        /** 붙을 때 쓰는 호스트 — 앞뒤 빈칸과 끝의 점 하나(FQDN 꼴 `proxy.example.com.`)를 뗀다. 끝 점이 남으면 TLS 의 SNI 로 쓸 수 없다. */
-        fun connectHost(host: String): String = host.trim().removeSuffix(".")
+        /**
+         * 붙을 때 쓰는 호스트 — 앞뒤 빈칸과 끝의 점 하나(FQDN 꼴 `proxy.example.com.`)를 뗀다. 끝 점이 남으면 TLS 의 SNI 로 쓸 수 없다.
+         *
+         * **국제화 이름은 퓨니코드(ACE)로 바꾼다** — 이름 풀이(`InetAddress` — 안드로이드는 IDN 을 바꾸지 않는다)·인증서의 이름 견주기가 ASCII
+         * 이름을 본다. 그대로 넘기면 설정은 받는데 붙지 못한다. 그때 유니코드의 점(`。．｡`)도 `.` 이 된다. ASCII 뿐인 이름은 건드리지 않는다.
+         * 바꾸지 못하면 그대로 돌려준다(그런 이름은 [checkHost] 가 받지 않는다).
+         */
+        fun connectHost(host: String): String {
+            val h = host.trim()
+            val ascii = if (h.all { it.code < 0x80 }) h else try {
+                IDN.toASCII(h, IDN.USE_STD3_ASCII_RULES)
+            } catch (e: RuntimeException) {
+                h
+            }
+            return ascii.removeSuffix(".")
+        }
 
         /**
          * TLS 의 SNI 로 쓸 수 있는 이름인가 — 중계가 원격에 붙을 때 `SNIHostName` 이 받지 않는 꼴(밑줄 같은 글자·앞뒤 하이픈·빈 마디·63자 넘는
          * 마디)이면 연결마다 실패한다. `SNIHostName` 과 같은 판정(`IDN.toASCII` 의 STD3 규칙)을 쓴다. IP 글자는 SNI 를 쓰지 않으므로 통과하고,
-         * 끝의 점 하나는 붙는 쪽이 뗀다([connectHost]).
+         * 끝의 점 하나는 붙는 쪽이 뗀다([connectHost]) — **뗀 뒤에도 점으로 끝나면**(끝 점 둘 — `IDN.toASCII` 는 끝 점을 그대로 둔다) 받지 않는다.
+         * ASCII 로 바뀌지 않은 이름도 받지 않는다.
          */
         private fun usableName(host: String): Boolean {
             val h = connectHost(host)
             if (h.isEmpty()) return false
             if (':' in h || IpLiterals.isIpv4(h)) return true
+            if (h.endsWith('.') || h.any { it.code >= 0x80 }) return false
             return try {
                 IDN.toASCII(h, IDN.USE_STD3_ASCII_RULES).isNotEmpty()
             } catch (e: IllegalArgumentException) {

@@ -130,6 +130,52 @@ class HlsTest {
     }
 
     @Test
+    fun BOM_으로_시작해도_읽는다() {
+        // 쪽의 재생기는 튼다(브라우저가 응답을 글로 풀 때 BOM 이 떨어진다) — 앱은 바이트를 그대로 글로 바꿔 BOM 이 첫 줄에 붙어 온다.
+        val text = 0xFEFF.toChar() + "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n"
+        val m = assertIs<HlsPlaylist.Media>(HlsPlaylist.parse(text, "https://cdn.test/v/index.m3u8"))
+        assertEquals("https://cdn.test/v/seg0.ts", m.segments.single().uri)
+        // 가운데의 BOM 까지 봐주지는 않는다.
+        assertFailsWith<HlsPlaylist.Invalid> { HlsPlaylist.parse("x" + text, "https://cdn.test/v/index.m3u8") }
+    }
+
+    @Test
+    fun 틀린_바이트_범위는_재생목록을_거절한다() {
+        // 길이·시작은 서버가 적은 값이다 — 음수나 Long 을 넘는 끝을 그대로 내주면 받는 쪽의 범위 셈이 런타임 예외를 던진다.
+        fun ranges(vararg tags: String): List<HlsPlaylist.ByteRange?> {
+            val text = "#EXTM3U\n" + tags.joinToString("") { "#EXTINF:1,\n#EXT-X-BYTERANGE:$it\nall.mp4\n" } + "#EXT-X-ENDLIST\n"
+            return assertIs<HlsPlaylist.Media>(HlsPlaylist.parse(text, "https://cdn.test/v/index.m3u8")).segments.map { it.byteRange }
+        }
+        // 거절한다 — '범위 없음' 으로 읽으면 파일 전체를 그 조각으로 이어 붙여 틀린 바이트가 '다 받음' 이 된다.
+        for (bad in listOf("-5@10", "5@-10", "9223372036854775807@10")) assertFailsWith<HlsPlaylist.Invalid>(bad) { ranges(bad) }
+        // 수가 아닌 것은 예전처럼 범위 없음.
+        assertEquals(listOf<HlsPlaylist.ByteRange?>(null), ranges("x@1"))
+        // 맞는 것은 그대로, 시작이 없으면 앞 조각의 끝에서 — 그 합도 넘치지 않는다.
+        val fine = ranges("5@10", "7")
+        assertEquals(listOf(10L to 5L, 15L to 7L), fine.map { it!!.offset to it.length })
+        assertFailsWith<HlsPlaylist.Invalid> { ranges("5@10", "7", "9223372036854775800") }
+        // 초기 조각의 범위도.
+        val text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"-1@0\"\n#EXTINF:1,\nseg.m4s\n#EXT-X-ENDLIST\n"
+        assertFailsWith<HlsPlaylist.Invalid> { HlsPlaylist.parse(text, "https://cdn.test/v/index.m3u8") }
+    }
+
+    @Test
+    fun 긴_바탕_주소를_줄마다_다시_나누지_않는다() {
+        // 지은 주소에 실리지 않는 긴 질의가 붙은 바탕(쪽이 고른 주소·넘겨주기의 Location)과 줄이 많은 재생목록 — 줄마다 바탕을 다시 나누면
+        // 줄 수 × 바탕 길이다(1 MB × 5만 줄 — 몇 분). 따로 된 스레드에서 돌려 되돌린 판도 시험이 멈추지 않고 깨지게 한다.
+        val base = "https://cdn.test/v/index.m3u8?" + "t".repeat(1024 * 1024)
+        val text = "#EXTM3U\n" + "#EXTINF:1,\na\n".repeat(50_000) + "#EXT-X-ENDLIST\n"
+        var got: HlsPlaylist? = null
+        val worker = Thread { got = HlsPlaylist.parse(text, base) }.apply { isDaemon = true }
+        worker.start()
+        worker.join(10_000)
+        assertFalse(worker.isAlive, "재생목록 읽기가 10초 안에 끝나지 않았다")
+        val m = assertIs<HlsPlaylist.Media>(got)
+        assertEquals(50_000, m.segments.size)
+        assertEquals("https://cdn.test/v/a", m.segments[0].uri)
+    }
+
+    @Test
     fun 속성_목록() {
         val a = HlsPlaylist.attributes("""BANDWIDTH=1,CODECS="a,b",NAME="x=y",DEFAULT=YES""")
         assertEquals("1", a["BANDWIDTH"])

@@ -20,5 +20,7 @@
     <string name="search_selection_empty">고른 글이 없습니다</string>
     <string name="suggest_clip_link">복사한 링크 열기</string>
     <string name="suggest_clip_no_link">복사한 글에서 링크를 찾지 못했습니다</string>
+    <!-- 아주 긴 주소(쪽이 지은 data: 고리 따위)는 공유·링크 복사·다른 브라우저로 넘기지 않는다 — Ui.canHandOff. -->
+    <string name="url_too_long">주소가 너무 깁니다</string>
     <item name="menu_search_selection" type="id" />
 </resources>

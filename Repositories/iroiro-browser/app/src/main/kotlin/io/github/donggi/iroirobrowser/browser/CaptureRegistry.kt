@@ -38,6 +38,9 @@ object CaptureRegistry {
 
     fun snapshot(): List<Active> = active
 
+    /** 알림의 '저장' 이 할 일이 있는가 — 녹화 중이거나(멈추고 저장) 담긴 것이 있는 가로채기가 하나라도 있다([CaptureSession.canSave]). */
+    fun anySavable(list: List<Active>): Boolean = list.any { it.recording != null || it.capture?.canSave == true }
+
     /** [dir] 은 쓰는 중이거나 저장으로 넘겼다 — 남은 것이 아니다. */
     fun claim(dir: File) {
         claimed += dir.absolutePath

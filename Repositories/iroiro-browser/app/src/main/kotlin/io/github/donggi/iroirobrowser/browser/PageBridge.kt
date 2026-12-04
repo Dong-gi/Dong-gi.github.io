@@ -168,6 +168,15 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
     /** 녹화나 가로채기를 하는 중이다. */
     val busy: Boolean get() = capture != null || recording != null
 
+    /**
+     * 쪽이 살아 있어야 끝나는 일이 있다 — 녹화·가로채기, 그리고 **blob 을 넘겨받는 중**(덩이를 쪽이 넘긴다). 이 탭은 접지 않는다(접으면 쪽이
+     * 사라져 받기가 '멈췄습니다' 로 실패한다).
+     */
+    val holdsPage: Boolean get() = busy || transfers.isNotEmpty()
+
+    /** 지금 끝내면 저장할 것이 있는가 — 녹화는 받은 바이트, 가로채기는 담길 것([dispose] 가 저장으로 넘기는 조건과 같다). */
+    val hasSavable: Boolean get() = recording?.let { it.bytes > 0 } == true || capture?.savables()?.isNotEmpty() == true
+
     /** 이 탭의 틀들에서 재생 중인 미디어(화면 켜 두기 — [ScreenWake]). 메인 스레드. */
     val playing = PlayingMedia()
 
@@ -522,7 +531,8 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
         }
         recording?.takeIf { it.id == o.optInt("id") }?.let {
             events.trace("recording error $why")
-            finishRecording(it, save = true)
+            // 받은 데까지 저장한다 — 사용자가 버리기로 하고 멈추는 중이었으면(closed) 버린다(녹화하던 틀의 문서가 떠날 때도 이 알림이 온다).
+            finishRecording(it, save = !it.closed)
         }
     }
 

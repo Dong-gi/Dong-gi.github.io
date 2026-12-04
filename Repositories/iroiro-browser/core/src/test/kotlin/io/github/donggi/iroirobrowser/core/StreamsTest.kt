@@ -53,6 +53,29 @@ class StreamsTest {
     }
 
     @Test
+    fun 읽기_전마다_그만둘_기회를_준다() {
+        // 한 바이트씩 흘리는 흐름 — 읽기 시간 제한 안쪽으로 조금씩 주는 서버처럼. 그만두라는 깃발을 읽기마다 봐야 상한까지 붙잡히지 않는다.
+        val drip = object : InputStream() {
+            var reads = 0
+            override fun read(): Int = 1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                reads++
+                b[off] = 1
+                return 1
+            }
+        }
+        var stop = false
+        val failure = assertFailsWith<IllegalStateException> {
+            Streams.readAll(drip, 1_000_000) {
+                if (drip.reads == 3) stop = true
+                check(!stop) { "그만" }
+            }
+        }
+        assertEquals("그만", failure.message)
+        assertEquals(3, drip.reads, "깃발이 선 뒤에는 더 읽지 않는다")
+    }
+
+    @Test
     fun 앞머리만_읽고_나머지는_남긴다() {
         val input = ByteArrayInputStream(data)
         assertContentEquals(data.copyOfRange(0, 300), Streams.readHead(input, 300))

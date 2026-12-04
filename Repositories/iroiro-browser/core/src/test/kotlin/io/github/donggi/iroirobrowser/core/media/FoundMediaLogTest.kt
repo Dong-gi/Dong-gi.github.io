@@ -212,6 +212,33 @@ class FoundMediaLogTest {
     }
 
     @Test
+    fun 아래가_너무_많은_마스터는_쥐지_않는다() {
+        // 읽은 마스터의 아래 주소는 탭이 그 페이지를 기억하는 동안 쥔다 — 쪽이 고른 재생목록을 뒤에서 저절로 읽으므로, 화질 수만 줄짜리
+        // 마스터 몇 개가 수백 MB 를 쥐게 한다. 넘으면 읽지 못한 것으로 둔다(아래 재생목록은 숨지 않는다).
+        fun masterOf(variants: Int, name: (Int) -> String) =
+            HlsPlaylist.parse("#EXTM3U\n" + (1..variants).joinToString("") { "#EXT-X-STREAM-INF:BANDWIDTH=$it\n${name(it)}\n" }, "https://cdn.test/v/master.m3u8")
+        fun read(playlist: HlsPlaylist): FoundMediaLog.Entry {
+            val log = opened()
+            val master = "https://cdn.test/v/master.m3u8"
+            log.found(master, MediaKind.HLS, 200)
+            log.claimRead(master)
+            log.readDone(master, playlist)
+            return log.listing(300).current.single().entry
+        }
+        val many = read(masterOf(FoundMediaLog.MAX_CHILDREN + 1) { "v$it.m3u8" })
+        assertEquals(FoundMediaLog.Read.FAILED, many.read)
+        assertNull(many.master)
+        // 수는 적어도 글자가 많으면.
+        val long = read(masterOf(8) { "v$it/" + "x".repeat((FoundMediaLog.MAX_CHILD_CHARS / 8).toInt()) + ".m3u8" })
+        assertEquals(FoundMediaLog.Read.FAILED, long.read)
+        assertNull(long.master)
+        // 상한 안이면 그대로 쥔다.
+        val fine = read(masterOf(FoundMediaLog.MAX_CHILDREN) { "v$it.m3u8" })
+        assertEquals(FoundMediaLog.Read.MASTER, fine.read)
+        assertEquals(FoundMediaLog.MAX_CHILDREN, fine.master!!.variants)
+    }
+
+    @Test
     fun 오래된_앞_페이지는_버린다() {
         val log = FoundMediaLog(maxPreviousPages = 2, keepMs = 10_000)
         // 이름에 숫자가 없게(경로만 다르게) — 번호만 다른 파일은 한 묶음이 된다.

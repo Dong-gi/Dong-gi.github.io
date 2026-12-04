@@ -208,4 +208,33 @@ class ProxySettingsTest {
         assertEquals("proxy.example.com", ProxySettings.connectHost(" proxy.example.com. "))
         assertEquals("proxy.example.com", ProxySettings.connectHost("proxy.example.com"))
     }
+
+    @Test
+    fun 끝_점_둘과_유니코드_점은_SNI_에_닿기_전에_거른다() {
+        // 끝 점 하나를 떼고도 점이 남는 이름은 SNIHostName 이 던진다(요청마다 502) — `IDN.toASCII` 는 끝 점을 그대로 두므로 따로 거른다.
+        for (bad in listOf("proxy.example.com..", "proxy.example.com.。", "proxy.example.com。.", "10.0.0.5..")) {
+            assertNotNull(ProxySettings.checkHost(bad), bad)
+        }
+        // 유니코드의 점(。．｡)은 `.` 으로 읽는다 — 끝에 하나 있으면 FQDN 꼴의 끝 점처럼 뗀다.
+        for (dotted in listOf("proxy。example．com", "proxy.example.com。", "proxy｡example｡com｡")) {
+            assertNull(ProxySettings.checkHost(dotted), dotted)
+            assertEquals("proxy.example.com", ProxySettings.connectHost(dotted), dotted)
+            javax.net.ssl.SNIHostName(ProxySettings.connectHost(dotted)) // 던지지 않는다
+        }
+    }
+
+    @Test
+    fun 국제화_이름은_붙을_때_퓨니코드로_바꾼다() {
+        // 이름 풀이와 인증서의 이름 견주기는 ASCII 이름을 본다 — 유니코드 그대로 넘기면 설정은 받는데 붙지 못한다.
+        val ace = ProxySettings.connectHost(" 프록시.example.com. ")
+        assertEquals(java.net.IDN.toASCII("프록시") + ".example.com", ace)
+        assertTrue(ace.startsWith("xn--") && ace.all { it.code < 0x80 }, ace)
+        // ASCII 이름·IP 글자는 건드리지 않는다(대소문자도).
+        assertEquals("Proxy.Example.com", ProxySettings.connectHost("Proxy.Example.com"))
+        assertEquals("10.0.0.5", ProxySettings.connectHost("10.0.0.5"))
+        assertEquals("::1", ProxySettings.connectHost("::1"))
+        // 바꿀 수 없는 이름은 그대로 돌려주고(던지지 않는다) 설정이 받지 않는다.
+        assertEquals("프록_시.example.com", ProxySettings.connectHost("프록_시.example.com"))
+        assertNotNull(ProxySettings.checkHost("프록_시.example.com"))
+    }
 }

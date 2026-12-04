@@ -19,7 +19,10 @@ object Id3Timestamp {
         if (data[5].toInt() and 0x40 != 0) {
             // 확장 머리 — 2.4 는 제 길이를 포함한 syncsafe, 2.3 은 제 길이를 뺀 보통 정수.
             if (p + 4 > end) return null
-            p += if (major == 4) syncsafe(data, p) else int32(data, p) + 4
+            // 길이는 조각이 적은 값이다 — Long 으로 더해 음수(맨 위 비트가 선 2.3 의 정수)와 넘침을 거른다. p 가 음수가 되면 배열 밖을 읽는다.
+            val next = p + if (major == 4) syncsafe(data, p).toLong() else int32(data, p) + 4L
+            if (next < p || next > end) return null
+            p = next.toInt()
         }
         val idLength = if (major == 2) 3 else 4
         val headerLength = if (major == 2) 6 else 10
@@ -32,7 +35,8 @@ object Id3Timestamp {
                 else -> syncsafe(data, p + 4)
             }
             val body = p + headerLength
-            if (size <= 0 || body + size > end) return null
+            // 넘침 없이 견준다 — 큰 길이에 body + size 가 음수가 되면 이 검사를 지나 p 가 뒤로 간다.
+            if (size <= 0 || size > end - body) return null
             if (id == "PRIV" || id == "PRV") {
                 var nul = body
                 while (nul < body + size && data[nul].toInt() != 0) nul++

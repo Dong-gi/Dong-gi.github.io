@@ -315,24 +315,35 @@ class MediaChooser(private val activity: Activity, private val host: Host) {
                     val group = master.audio.filter { it.groupId == g && it.uri != null }
                     (group.firstOrNull { it.isDefault } ?: group.firstOrNull())?.uri
                 }
-                startHls(request, v.uri, request.base, audio)
+                // 화질의 표지 — 멈춘 받기를 새 주소로 이을 때 다른 화질에 이어 붙지 않게(주소의 질의로 화질을 가르는 사이트).
+                startHls(request, v.uri, request.base, audio, variant = "${v.bandwidth}/${v.resolution.orEmpty()}/${v.codecs.orEmpty()}")
             }
         }
         // 소리만 — 따로 된 소리 재생목록마다(말이 여럿이면 하나씩).
         for (r in master.audio.filter { it.uri != null }.distinctBy { it.uri }) {
             val uri = r.uri ?: continue
             choices += Choice(activity.getString(R.string.media_audio_only, r.name.ifBlank { r.language ?: r.groupId }), null) {
-                startHls(request, uri, activity.getString(R.string.media_audio_name, request.base), null, audioOnly = true)
+                val variant = "audio/${r.groupId}/${r.language.orEmpty()}/${r.name}"
+                startHls(request, uri, activity.getString(R.string.media_audio_name, request.base), null, audioOnly = true, variant = variant)
             }
         }
         host.trace("media variants ${master.variants.joinToString { it.label }}")
         showChoices(R.string.media_choose_quality, choices)
     }
 
-    private fun startHls(request: MediaRequest, url: String, base: String, audioUrl: String?, audioOnly: Boolean = false) {
+    private fun startHls(
+        request: MediaRequest,
+        url: String,
+        base: String,
+        audioUrl: String?,
+        audioOnly: Boolean = false,
+        variant: String? = null,
+    ) {
         host.askNotificationPermission()
         // 그 탭이 쥔 쪽의 요청 머리를 함께 — 잠긴 HLS 의 열쇠를 쪽처럼 받는다(메모리에만 — PageRequests).
-        app.downloads.enqueueHls(url, audioUrl, base, request.userAgent, request.pageUrl, request.pageTitle, audioOnly, request.tab.requests)
+        app.downloads.enqueueHls(
+            url, audioUrl, base, request.userAgent, request.pageUrl, request.pageTitle, audioOnly,
+            variant = variant, pageRequests = request.tab.requests)
         Toast.makeText(activity, if (audioUrl != null) R.string.media_separate_audio else R.string.download_started, Toast.LENGTH_LONG).show()
         host.trace("hls started $url audio=${audioUrl ?: "-"}")
     }

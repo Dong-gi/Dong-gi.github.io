@@ -1,5 +1,6 @@
 package io.github.donggi.iroirobrowser.browser
 
+import io.github.donggi.iroirobrowser.net.LocalRelay
 import io.github.donggi.iroirobrowser.proxy.NetworkPath.Phase
 
 /**
@@ -31,6 +32,9 @@ object PageErrors {
 
         /** WebView 가 앱 안의 중계에 닿지 못했거나 중계와 계정이 맞지 않았다(길을 다시 세우는 순간 등). */
         RELAY,
+
+        /** 중계에는 닿았는데 중계가 이 요청을 처리하지 못했다(뜻밖의 예외·자리 없음·받지 않는 요청 — `LocalRelay.OWN_FAILURES`). 프록시의 탓이 아니다. */
+        RELAY_ERROR,
         NAME_NOT_RESOLVED,
         OFFLINE,
         TIMEOUT,
@@ -85,11 +89,36 @@ object PageErrors {
                 // 길이 망가졌으면 연결 쪽 오류의 까닭은 길이다(사이트 탓이 아니다).
                 if (path != null && r in PATH_SENSITIVE) path else r
             }
-            is Source.Relay -> relayReason(source.marker) ?: path ?: Reason.PROXY_UNREACHABLE
+            is Source.Relay -> relayReason(source.marker, path)
             is Source.Proxy -> squidReason(source.squidError)
         }
         val port = if (reason == Reason.PROXY_REFUSED) unusualTlsPort(url) else null
         return Verdict(reason, port)
+    }
+
+    /**
+     * 주 문서의 오류 응답(400 이상)이 **프록시가 만든 것**이면 그 길([Source.Relay]·[Source.Proxy]), 사이트의 것이면 null. 재료는 응답의 머리
+     * ([relayMarker] 는 `X-Iroiro-Relay`, [squidError] 는 `X-Squid-Error` — 없으면 null)인데 **사이트도 그 머리를 달 수 있어** 그대로 믿지 않는다
+     * (믿으면 쪽 하나가 '프록시 주소를 넣지 않았다 — 스위치로 끄라' 는 이 앱의 덮개를 띄운다):
+     *
+     * - 프록시가 만든 응답은 **평문 http 주소에만** 온다 — https 는 터널이 실패해 연결 오류로만 보이고, 터널 안의 응답은 모두 사이트의 것이다.
+     * - 중계의 표는 **중계가 방금 그 까닭으로 응답을 만들었을 때만**([relayAnswered] — `LocalRelay.answeredRecently`: 이 프로세스 안의 기억이라
+     *   쪽이 꾸미지 못한다. 쪽이 할 수 있는 것은 진짜 실패에 때를 맞추는 것뿐이다).
+     * - 프록시 서버의 머리는 확인할 길이 없다 — 프록시를 정해 켠 동안([proxyConfigured])의 http 주소에서만 읽는다. 그 까닭([squidReason])은 모두
+     *   '이 사이트' 에 관한 것이라, 꾸며도 제 쪽이 열리지 않았다는 말이 될 뿐이다.
+     */
+    fun proxyAnswer(
+        url: String,
+        status: Int,
+        relayMarker: String?,
+        squidError: String?,
+        proxyConfigured: Boolean,
+        relayAnswered: (String) -> Boolean,
+    ): Source? {
+        if (!url.startsWith("http://", ignoreCase = true)) return null
+        if (relayMarker != null && relayAnswered(relayMarker)) return Source.Relay(relayMarker, status)
+        if (squidError != null && proxyConfigured) return Source.Proxy(squidError, status)
+        return null
     }
 
     /** 덮개를 띄우지 않는 오류 — 사용자가 멈췄거나 다른 탐색이 앞선 것(`ERR_ABORTED`), 다른 앱으로 넘긴 스킴. */
@@ -113,15 +142,20 @@ object PageErrors {
         else -> null
     }
 
-    private fun relayReason(marker: String): Reason? = when {
+    /** 중계의 표의 까닭. [path] 는 길이 망가졌을 때의 까닭(멀쩡하면 null) — 모르는 표와 시간 초과는 그것이 먼저다. */
+    private fun relayReason(marker: String, path: Reason?): Reason = when {
         marker == "not-configured" -> Reason.NOT_CONFIGURED
         marker == "loopback-blocked" -> Reason.LOCAL_ADDRESS
         marker == "upstream-auth" -> Reason.PROXY_AUTH
         marker == "upstream-unreachable" || marker == "upstream-closed" -> Reason.PROXY_UNREACHABLE
         marker.startsWith("upstream-status-") -> Reason.PROXY_REFUSED
-        // 원격 프록시가 시간 안에 답하지 않았다(중계의 `upstream-timeout`) — Squid 의 시간 초과 쪽과 같은 까닭으로.
-        marker == "upstream-timeout" -> Reason.TIMEOUT
-        else -> null
+        // 원격 프록시가 시간 안에 답하지 않았다(중계의 `upstream-timeout`) — Squid 의 시간 초과 쪽과 같은 까닭으로. 사이트가 느린 것인지
+        // 프록시까지의 길이 멈춘 것인지 중계는 모른다 — 길이 망가졌으면 길의 까닭이다(WebView 의 시간 초과와 같게 — PATH_SENSITIVE).
+        marker == "upstream-timeout" -> path ?: Reason.TIMEOUT
+        // 중계 자신의 일 — '프록시에 닿지 못했다' 가 아니다.
+        marker in LocalRelay.OWN_FAILURES -> Reason.RELAY_ERROR
+        // 모르는 표는 길의 상태로, 그것도 모르면 '프록시에 닿지 못함'.
+        else -> path ?: Reason.PROXY_UNREACHABLE
     }
 
     private fun squidReason(header: String): Reason = when (header.trim().substringBefore(' ')) {

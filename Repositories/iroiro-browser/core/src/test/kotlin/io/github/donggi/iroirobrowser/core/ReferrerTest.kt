@@ -51,6 +51,46 @@ class ReferrerTest {
     }
 
     @Test
+    fun URI_가_못_읽는_글자가_있어도_Referer_를_싣는다() {
+        // java.net.URI 는 이 글자들(질의의 대괄호·세로 막대·중괄호·`^`, 풀리지 않는 `%zz`, 호스트의 밑줄)에 던지거나 호스트를 읽지 못한다 —
+        // 그런 쪽·대상에서는 Referer 가 통째로 빠져 Referer 를 보는 CDN 이 403 을 냈다. 브라우저는 그대로 싣는다.
+        assertEquals("https://a.test/search?tags[]=x&q=a|b", ref("https://a.test/search?tags[]=x&q=a|b#top", "https://a.test/f.zip"))
+        assertEquals("https://a.test/p?x=%zz", ref("https://a.test/p?x=%zz", "https://a.test/f"))
+        assertEquals("https://a.test/", ref("https://a.test/p?x={1}^2", "https://cdn.test/f"))
+        assertEquals("https://my_site.test/p", ref("https://my_site.test/p", "https://my_site.test/f"))
+        // 대상(홉)의 주소에 있어도.
+        assertEquals("https://a.test/p", ref("https://a.test/p", "https://a.test/f?sig=a|b&k[]=1"))
+        assertEquals("https://a.test/", ref("https://a.test/p", "https://my_cdn.test/seg{1}.ts"))
+        // 정책은 그대로 — https 에서 http 로는 보내지 않는다.
+        assertNull(ref("https://a.test/p?q=a|b", "http://a.test/f"))
+        assertNull(ref("https://a.test/p?q=a|b", "http://cdn.test/f?k[]=1"))
+    }
+
+    @Test
+    fun 사용자_정보는_싣지_않는다() {
+        // 브라우저는 Referer 에서 사용자 정보와 조각을 뺀다.
+        assertEquals("https://a.test/p?q=1", ref("https://user:pw@a.test/p?q=1#f", "https://a.test/f"))
+        assertEquals("https://a.test/", ref("https://user:pw@a.test/p", "https://cdn.test/f"))
+        assertEquals("https://a.test", ref("https://user@a.test", "https://a.test/f"))
+        // 길·질의의 `@` 는 사용자 정보가 아니다.
+        assertEquals("https://a.test/@me?mail=a@b.test", ref("https://a.test/@me?mail=a@b.test", "https://a.test/f"))
+        assertEquals("https://a.test?mail=a@b.test", ref("https://a.test?mail=a@b.test", "https://a.test/f"))
+    }
+
+    @Test
+    fun 읽는_곳마다_갈리는_주소와_머리에_못_싣는_글자() {
+        val backslash = 92.toChar()
+        // 브라우저는 역슬래시를 빗금으로 읽는다(쪽의 호스트는 a.test) — evil.test 와 같은 출처로 읽어 쪽의 주소를 거기 싣지 않는다.
+        assertNull(ref("https://a.test$backslash@evil.test/secret?token=1", "https://evil.test/f"))
+        assertNull(ref("https://a.test/secret?token=1", "https://evil.test$backslash@a.test/f"))
+        // 머리의 값으로 실을 수 없는 글자(빈칸·제어 글자·ASCII 밖)가 길·질의에 있으면 출처만, 호스트에 있으면 없다(HTTP 가 그런 값에 던진다).
+        assertEquals("https://a.test/", ref("https://a.test/a b", "https://a.test/f"))
+        assertEquals("https://a.test/", ref("https://a.test/p?q=한글", "https://a.test/f"))
+        assertEquals("https://a.test/", ref("https://a.test/p" + 10.toChar() + "X-Injected: 1", "https://a.test/f"))
+        assertNull(ref("https://한글.test/p", "https://한글.test/f"))
+    }
+
+    @Test
     fun 웹이_아니면_없다() {
         assertNull(ref(null, "https://a.test/f"))
         assertNull(ref("about:blank", "https://a.test/f"))

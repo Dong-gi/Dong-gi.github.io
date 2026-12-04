@@ -117,18 +117,24 @@ class PageClient(private val host: PageHost, private val tab: Tab) : WebViewClie
     /**
      * 중계가 스스로 만든 오류 응답(정하지 않음·원격 불통·계정 거절 — `X-Iroiro-Relay` 머리)도 주 문서의 오류로 친다(기록에 적지 않게, 덮개가
      * 까닭을 말하게). 프록시 서버(Squid)가 만든 오류 쪽(`X-Squid-Error`)도 — 그 쪽은 영어라 덮개가 우리말로 까닭을 덧붙인다.
+     *
+     * **그 머리는 사이트도 달 수 있다** — 믿을지는 [PageErrors.proxyAnswer] 가 정한다(평문 http 주소에서만, 중계의 표는 중계가 방금 그 까닭으로
+     * 응답을 만들었을 때만). 믿지 않으면 여느 사이트의 오류 응답이다(그 쪽을 그대로 보인다).
      */
     override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
         if (!request.isForMainFrame) return
         val headers = errorResponse.responseHeaders ?: return
         val url = request.url.toString()
-        val relay = headers.entries.firstOrNull { it.key.equals(LocalRelay.MARKER, ignoreCase = true) }
-        if (relay != null) {
-            host.onMainFrameError(tab, url, PageErrors.Source.Relay(relay.value.orEmpty(), errorResponse.statusCode))
-            return
-        }
-        val squid = headers.entries.firstOrNull { it.key.equals(SQUID_ERROR, ignoreCase = true) }
-        if (squid != null) host.onMainFrameError(tab, url, PageErrors.Source.Proxy(squid.value.orEmpty(), errorResponse.statusCode))
+        val relay = host.network.relay
+        val source = PageErrors.proxyAnswer(
+            url = url,
+            status = errorResponse.statusCode,
+            relayMarker = headers.entries.firstOrNull { it.key.equals(LocalRelay.MARKER, ignoreCase = true) }?.let { it.value.orEmpty() },
+            squidError = headers.entries.firstOrNull { it.key.equals(SQUID_ERROR, ignoreCase = true) }?.let { it.value.orEmpty() },
+            proxyConfigured = relay?.isConfigured == true,
+            relayAnswered = { marker -> relay?.answeredRecently(marker) == true },
+        ) ?: return
+        host.onMainFrameError(tab, url, source)
     }
 
     override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
