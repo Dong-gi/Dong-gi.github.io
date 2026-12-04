@@ -36,6 +36,14 @@ internal class DeviceKeyCipher(private val alias: String) {
         return String(cipher.doFinal(bytes.copyOfRange(1 + ivLength, bytes.size)), Charsets.UTF_8)
     }
 
+    /**
+     * 이 별칭의 키를 버린다 — 다음에 잠그거나 열 때 새로 만든다. **이 키로 잠근 값은 다시 열 수 없다** — 키가 망가져 어차피 열 수 없을 때만 부른다
+     * (부르는 쪽이 정한다). 실패를 잡지 않는다.
+     */
+    fun reset() {
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
+    }
+
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(alias, null) as? SecretKey)?.let { return it }

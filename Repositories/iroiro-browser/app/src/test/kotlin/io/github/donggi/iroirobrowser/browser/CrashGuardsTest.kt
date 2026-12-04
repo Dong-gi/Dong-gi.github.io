@@ -133,10 +133,16 @@ class CrashGuardsTest {
     fun 기기_키의_실패는_런타임_예외까지_잡고_켜기만_바꿀_때는_비밀번호를_다시_잠그지_않는다() {
         val box = source("proxy/SecretBox.kt")
         assertTrue(body(box, "fun open(").contains("catch (e: RuntimeException)"))
-        assertTrue(body(box, "fun sealOrNull(").contains("catch (e: RuntimeException)"))
+        assertTrue(body(box, "private fun attempt(").contains("catch (e: RuntimeException)"))
+        // 기기 키를 버리는 곳은 프록시 비밀번호의 복구 하나뿐이다(판단은 SecretBoxTest) — 저장된 값을 늘 밝혀 넘기고(기본값 없음), 테더의
+        // 패스프레이즈에는 넣지 않았다(그쪽은 열지 못해도 덮어쓰지 않는 약속이다).
+        assertTrue(box.contains("fun sealOrNull(plain: String, stored: String?): String? ="))
+        assertTrue(box.contains("storedOpens = { stored != null && open(stored) != null }, reset = { cipher.reset() })"))
+        assertEquals(1, box.split("cipher.reset()").size - 1, "키를 버리는 곳은 하나")
+        assertFalse(source("tether/TetherSettings.kt").contains("reset()"))
         val save = body(source("proxy/SettingsStore.kt"), "fun save(s: ProxySettings")
         assertTrue(save.contains("if (!keepSecret) {"))
-        assertTrue(save.contains("SecretBox.sealOrNull(s.password) ?: return false"), "잠그지 못하면 아무것도 쓰지 않는다")
+        assertTrue(save.contains("SecretBox.sealOrNull(s.password, prefs.getString(K_SECRET, null)) ?: return false"), "잠그지 못하면 아무것도 쓰지 않는다")
         assertFalse(save.contains("SecretBox.seal(s.password)"))
         val update = body(source("proxy/NetworkPath.kt"), "fun update(")
         assertTrue(update.contains("if (!store.save(newSettings, keepSecret = newSettings.password == old.password)) return false"))

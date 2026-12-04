@@ -44,7 +44,8 @@ class SettingsStore(context: Context) {
     fun save(s: ProxySettings, keepSecret: Boolean = false): Boolean {
         val edit = prefs.edit()
         if (!keepSecret) {
-            val sealed = if (s.password.isEmpty()) null else SecretBox.sealOrNull(s.password) ?: return false
+            // 저장된 잠긴 값을 함께 넘긴다 — 잠그지 못했고 그것도 열리지 않으면 기기 키를 새로 만들어 한 번 더 해 본다([SecretBox.sealOrNull]).
+            val sealed = if (s.password.isEmpty()) null else SecretBox.sealOrNull(s.password, prefs.getString(K_SECRET, null)) ?: return false
             edit.putString(K_SECRET, sealed)
         }
         edit
