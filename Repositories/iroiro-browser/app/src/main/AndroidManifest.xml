@@ -40,6 +40,12 @@
     <uses-permission
         android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
+    <!--
+      로컬 망(Android 17 부터, targetSdk 37 — 런타임 권한, 묶음은 '근처 기기'): 핫스팟 손님의 들어오는 연결을 받고(테더링), 사설망의 주소를
+      바로 여는 데(프록시를 껐거나 예외 규칙에 든 주소 — 브라우저·내려받기) 든다. 16 에는 없는 권한이라 그 기기에서는 선언이 무시된다. 묻는 자리는 둘 —
+      '테더링 켜기'(TetherPermissions)와 사설망의 주소를 바로 열 때(LocalNetworkPermission).
+    -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!--
       네트워크 보안 설정은 빌드마다 다르다(app/build.gradle.kts 의 자리표시자): 릴리스는 시스템 인증서만 믿고 평문 http 쪽을 허락한다

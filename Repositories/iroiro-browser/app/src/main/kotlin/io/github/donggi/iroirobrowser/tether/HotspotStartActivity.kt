@@ -21,7 +21,7 @@ import io.github.donggi.iroirobrowser.R
  * 투명 테마 + `noHistory` + `excludeFromRecents` 로 보이지 않게 한다(`Theme.NoDisplay` 는 onResume 이 끝나기 전에 finish 하지 않으면 죽는다).
  * 시작은 [onResume] 에서 — `createGroup` 이 돌 때 화면이 실제로 앞에 있어야 한다.
  *
- * 권한(위치·근처 기기)이 없으면 켜지 않고 테더 화면을 연다 — 권한은 그 화면에서 사용자가 '테더링 켜기' 를 누를 때만 청한다.
+ * 권한(근처 기기 — Android 17 부터는 로컬 망도)이 없으면 켜지 않고 테더 화면을 연다 — 권한은 그 화면에서 사용자가 '테더링 켜기' 를 누를 때만 청한다.
  */
 class HotspotStartActivity : Activity() {
 

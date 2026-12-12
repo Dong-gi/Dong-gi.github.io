@@ -198,7 +198,7 @@ class TetherActivity : Activity() {
         // 잠가 두지 못해도 이 프로세스의 서비스는 이 값을 쓴다 — 알리기만 한다.
         if (!settings.save(typedSsid, typedPassphrase)) Toast.makeText(this, R.string.tether_passphrase_not_saved, Toast.LENGTH_LONG).show()
         passphraseUnreadable.visibility = View.GONE
-        // 꼭 필요한 권한(근처 기기)이 없을 때만 묻는다(알림도 함께 — 알림은 거절해도 켠다).
+        // 꼭 필요한 권한(근처 기기 — Android 17 부터는 로컬 망도, [TetherPermissions.required])이 없을 때만 묻는다(알림도 함께 — 알림은 거절해도 켠다).
         if (!TetherPermissions.hasHotspotPermission(this)) {
             requestPermissions(TetherPermissions.toRequest(this), REQ_HOTSPOT)
             return

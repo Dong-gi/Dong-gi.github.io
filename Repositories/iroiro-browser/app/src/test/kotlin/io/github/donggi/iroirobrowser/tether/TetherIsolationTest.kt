@@ -185,4 +185,20 @@ class TetherIsolationTest {
             val trimmed = line.trim()
             trimmed.startsWith("*") || trimmed.startsWith("/**") || trimmed.startsWith("//") || line.substringBefore(word).contains("//")
         }
+
+    @Test
+    fun 로컬_망_권한은_깃발_없이_선언하고_17_부터만_꼭_있어야_한다() {
+        val local = permissions().getValue("android.permission.ACCESS_LOCAL_NETWORK")
+        // 깃발·판 제한 없이 — 문서의 꼴 그대로. 16 에는 없는 권한이라 그 기기에서는 선언이 무시된다.
+        assertEquals("", local.attr("usesPermissionFlags"))
+        assertEquals("", local.attr("maxSdkVersion"))
+        assertEquals("android.permission.ACCESS_LOCAL_NETWORK", TetherPermissions.LOCAL_NETWORK)
+        // 16 에서 꼭 있어야 하는 것으로 치면 테더링이 켜지지 않는다(그 권한을 청하면 곧바로 거절로 돌아온다).
+        assertEquals(listOf("android.permission.NEARBY_WIFI_DEVICES"), TetherPermissions.required(36))
+        assertEquals(
+            listOf("android.permission.NEARBY_WIFI_DEVICES", "android.permission.ACCESS_LOCAL_NETWORK"),
+            TetherPermissions.required(37),
+        )
+        assertEquals(TetherPermissions.required(37), TetherPermissions.required(38))
+    }
 }

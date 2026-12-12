@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputType
 import android.text.format.Formatter
 import android.util.Log
@@ -87,6 +88,7 @@ import io.github.donggi.iroirobrowser.download.DownloadsActivity
 import io.github.donggi.iroirobrowser.download.GalleryPrompt
 import io.github.donggi.iroirobrowser.download.GalleryRules
 import io.github.donggi.iroirobrowser.library.LibraryActivity
+import io.github.donggi.iroirobrowser.proxy.LocalNetworkPermission
 import io.github.donggi.iroirobrowser.proxy.NetworkPath
 import io.github.donggi.iroirobrowser.proxy.NetworkPath.Phase
 import io.github.donggi.iroirobrowser.settings.SettingsActivity
@@ -377,6 +379,24 @@ class BrowserActivity : Activity(), PageHost {
 
     /** 앞에 있는가(onResume 부터 onPause 까지). */
     private var foreground = false
+
+    /** 로컬 망 권한(Android 17 부터)을 이 화면이 사는 동안 스스로 물었는가 — 쪽을 열 때마다 묻지 않는다(덮개의 단추는 늘 묻는다). */
+    private var localNetworkAsked = false
+
+    /** 로컬 망 권한을 묻게 한 탭 — 허용되면 그 탭을 다시 연다. */
+    private var localNetworkTab: Tab? = null
+
+    /** 그 물음이 덮개의 단추에서 왔는가 — 거절되면 앱 설정으로 가는 길을 알린다. */
+    private var localNetworkFromCover = false
+
+    /**
+     * 허용되면 다시 열 주소 — 스스로 물은 탐색의 것. 묻는 사이에 그 탭에 새 문서가 커밋됐거나(권한 없이도 닿았다) 다른 탐색이 시작되면 비운다.
+     * 뒤로·앞으로에서 물었으면 처음부터 없다(주소를 새로 열면 기록의 자리가 바뀐다).
+     */
+    private var localNetworkUrl: String? = null
+
+    /** 그 탐색이 새로 고침·되살리기였는가 — 다시 열 때도 그렇게. */
+    private var localNetworkReload = false
 
     /** 재생 때문에 미뤄 둔 밤 모드 다시 짓기가 있는가([onConfigurationChanged]). */
     private var rebuildPending = false
@@ -1056,6 +1076,14 @@ class BrowserActivity : Activity(), PageHost {
         override fun retry() {
             val tab = current ?: return
             trace("cover retry tab=${tab.id}")
+            // 로컬 망 권한이 없어 막힌 것이면 단추는 권한을 청한다 — 허용되면 그때 다시 연다([onRequestPermissionsResult]).
+            val error = tab.error
+            if (error != null && !error.retrying && error.verdict.reason == PageErrors.Reason.LOCAL_NETWORK &&
+                LocalNetworkPermission.missing(this@BrowserActivity)
+            ) {
+                requestLocalNetwork(tab, fromCover = true)
+                return
+            }
             // 덮개가 있는 탭의 새로 고침은 다시 시도다([reloadTab]).
             reloadTab(tab)
         }
@@ -2256,10 +2284,15 @@ class BrowserActivity : Activity(), PageHost {
                     if (navigation.isSameDocument) return
                     started[navigation] = SystemClock.elapsedRealtime()
                     tab.bridge?.onNavigationStarted(navigation.url)
+                    // 로컬 망 권한을 묻는 사이에 그 탭이 다른 탐색을 시작했다 — 허용돼도 앞의 주소를 다시 열지 않는다.
+                    if (tab == localNetworkTab) localNetworkUrl = null
+                    askLocalNetworkOnce(tab, navigation)
                 }
 
                 override fun onNavigationRedirected(navigation: Navigation) {
-                    if (!navigation.isSameDocument) tab.bridge?.onNavigationStarted(navigation.url)
+                    if (navigation.isSameDocument) return
+                    tab.bridge?.onNavigationStarted(navigation.url)
+                    askLocalNetworkOnce(tab, navigation)
                 }
 
                 override fun onNavigationCompleted(navigation: Navigation) {
@@ -2300,6 +2333,8 @@ class BrowserActivity : Activity(), PageHost {
     private fun onNavigationCommitted(tab: Tab, url: String, sameDocument: Boolean?, navigationStart: Long?) {
         // 다른 사이트의 문서면 쥐던 요청 머리를 버린다(값이 토큰일 수 있다 — PageRequests).
         if (sameDocument != true) tab.requests.committed(url, navigationStart)
+        // 로컬 망 권한을 묻는 사이에 쪽이 열렸다(권한 없이도 닿는 길이었다) — 허용돼도 다시 열지 않는다.
+        if (sameDocument != true && tab == localNetworkTab) localNetworkUrl = null
         val title = if (sameDocument == true) tab.title else ""
         if (!tab.media.commit(url, title, SystemClock.elapsedRealtime(), sameDocument, navigationStart)) return
         trace("media page ${if (sameDocument == true) "same-document" else "new"} $url")
@@ -2855,9 +2890,12 @@ class BrowserActivity : Activity(), PageHost {
 
     /** 주 문서의 오류를 탭에 둔다 — 같은 주소의 앞 오류가 더 자세하면(중계의 표·인증서) 그것을 두고 이번 실패로 다시 센다. */
     private fun setError(tab: Tab, url: String, source: PageErrors.Source) {
-        val next = PageError(url, source, network.state.phase, network.settings.enabled, SystemClock.elapsedRealtime())
+        // Android 17 부터 — 로컬 망 권한 없이 사설망으로 바로 간 연결은 시스템이 말없이 막는다. 까닭을 권한으로 고르게 그때의 상태를 싣는다.
+        val localBlocked = LocalNetworkPermission.missing(this) && LocalNetworkPermission.goesToLocalNetwork(url, network.httpRoute())
+        val next = PageError(url, source, network.state.phase, network.settings.enabled, SystemClock.elapsedRealtime(), localBlocked)
         val old = tab.error
-        if (old != null && !PageErrors.replaces(old.verdict, old.url == url, next.verdict)) {
+        // 권한의 상태가 바뀌었으면(허용한 뒤의 실패) 앞 오류를 두지 않는다 — 덮개가 없는 권한을 계속 탓하지 않게.
+        if (old != null && old.localBlocked == next.localBlocked && !PageErrors.replaces(old.verdict, old.url == url, next.verdict)) {
             old.committed = false
             old.retrying = false
             old.dismissed = false
@@ -2928,6 +2966,81 @@ class BrowserActivity : Activity(), PageHost {
         }
         renderProgress(tab)
         adStart(tab, url)
+    }
+
+    /**
+     * 로컬 망 권한(Android 17 부터 — [LocalNetworkPermission])을 스스로 묻는 자리 — 지금 탭의 주 문서가 사설망의 주소로 **바로** 가는데 권한이 없을 때,
+     * 이 화면이 사는 동안 한 번. **탐색이 시작될 때**(넘겨주기도) 묻는다 — 막힌 연결은 시간 초과까지 커밋되지 않아 '쪽을 열기 시작함'([onStarted])을
+     * 기다리면 덮개와 같은 때에야 묻게 된다. **쪽이 일으킨 탐색에는 묻지 않는다**(고리·스크립트의 이동 — 남의 쪽이 권한 창을 띄우지 못하게. 그때는
+     * 덮개의 [권한 허용] 으로. 사용자가 연 주소를 서버가 사설망으로 넘겨준 것에는 묻는다). 탐색은 막지 않는다(그 주소가 정말 막히는지는 앱이 모른다 — VPN·셀룰러로 가면 권한 없이도 열린다). 허용되면 그 탭을
+     * 다시 열고, 거절이면 그대로 둔다 — 열지 못하면 덮개가 까닭과 [권한 허용] 을 보인다. 16 에서는 아무것도 하지 않는다. 탐색 알림을 모르는
+     * WebView 에서는 스스로 묻지 않는다(덮개의 단추만).
+     */
+    private fun askLocalNetworkOnce(tab: Tab, navigation: Navigation) {
+        if (localNetworkAsked || tab != current || !foreground) return
+        if (!LocalNetworkPermission.missing(this)) return
+        if (navigation.wasInitiatedByPage()) return
+        if (!LocalNetworkPermission.goesToLocalNetwork(navigation.url, network.httpRoute())) return
+        localNetworkAsked = true
+        val reload = navigation.isReload || navigation.isRestore
+        requestLocalNetwork(tab, fromCover = false, reopenUrl = navigation.url.takeIf { reload || !navigation.isHistory }, reload = reload)
+    }
+
+    private fun requestLocalNetwork(tab: Tab, fromCover: Boolean, reopenUrl: String? = null, reload: Boolean = false) {
+        trace("local network ask tab=${tab.id} cover=$fromCover")
+        // 요청보다 먼저 적는다 — 다른 권한을 묻는 중이면 답(빈 배열)이 요청 안에서 곧바로 온다.
+        localNetworkTab = tab
+        localNetworkFromCover = fromCover
+        localNetworkUrl = reopenUrl
+        localNetworkReload = reload
+        requestPermissions(arrayOf(LocalNetworkPermission.NAME), REQ_LOCAL_NETWORK)
+    }
+
+    @Deprecated("플랫폼 Activity 의 결과 받기 — AndroidX 없이")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        // 알림 권한의 답은 쓰지 않는다(받기·녹화는 답을 기다리지 않고 간다).
+        if (requestCode != REQ_LOCAL_NETWORK) return
+        val tab = localNetworkTab
+        val fromCover = localNetworkFromCover
+        val url = localNetworkUrl
+        val reload = localNetworkReload
+        localNetworkTab = null
+        localNetworkFromCover = false
+        localNetworkUrl = null
+        localNetworkReload = false
+        when {
+            !LocalNetworkPermission.missing(this) -> if (tab != null) reopenAfterLocalNetworkGrant(tab, url, reload)
+            // 묻지 못했다(다른 권한을 묻는 중이었다) — 스스로 묻는 것은 다음에 다시 한다.
+            grantResults.isEmpty() -> if (!fromCover) localNetworkAsked = false
+            // 덮개의 단추로 물었는데 거절 — 시스템이 더는 묻지 않는 상태일 수 있다. 앱 설정으로 가는 길을 알린다.
+            fromCover -> if (!isDestroyed) {
+                messages.show(getString(R.string.local_network_denied), getString(R.string.local_network_settings)) { openAppSettings() }
+            }
+        }
+    }
+
+    /**
+     * 로컬 망 권한이 허용된 뒤 — 묻게 한 탭을 다시 연다. 그새 실패했으면 다시 시도와 같은 길로, 아직 걸려 있으면 [url](물은 탐색의 주소 — 그새 커밋됐거나
+     * 다른 탐색이 시작됐거나 뒤로·앞으로였으면 null)을 다시 연다 — 새로 고침·되살리기였으면([reload]) 그렇게.
+     */
+    private fun reopenAfterLocalNetworkGrant(tab: Tab, url: String?, reload: Boolean) {
+        if (tab !in tabs) return
+        // 그새 실패했다(덮개를 닫았어도) — 다시 시도와 같은 길로.
+        if (tab.error != null) {
+            reloadTab(tab)
+            return
+        }
+        if (url == null) return
+        trace("local network granted — reopen tab=${tab.id} reload=$reload")
+        if (reload) whenReady { if (tab in tabs) tab.webView?.reload() } else load(tab, url)
+    }
+
+    private fun openAppSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        } catch (_: ActivityNotFoundException) {
+            // 설정 화면이 없는 기기 — 알릴 것이 없다.
+        }
     }
 
     override fun onFinished(tab: Tab, url: String) {
@@ -3477,10 +3590,26 @@ class BrowserActivity : Activity(), PageHost {
     }
 
     override fun pickFiles(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean {
+        // File System Access 의 폴더·저장 요청(`showDirectoryPicker`·`showSaveFilePicker`: 폴더 통째·쓸 수 있는 새 파일)은 받지 않는다. targetSdk 37 부터
+        // (플랫폼 36.0 은 36 부터) WebView 가 그 요청도 이리로 보낸다([BrowserActivityFileModes]). 폴더째 올리는 입력(`webkitdirectory`)도 함께 거절된다.
+        if (!BrowserActivityFileModes.isPlainOpen(params.mode)) {
+            trace("file chooser refused mode=${params.mode}")
+            Toast.makeText(this, R.string.file_access_refused, Toast.LENGTH_LONG).show()
+            callback.onReceiveValue(null)
+            return true
+        }
         fileCallback?.onReceiveValue(null)
         fileCallback = callback
+        // 고르는 창은 앱이 짓는다(WebView 가 지어 주는 인텐트를 쓰지 않는다) — 그 변경이 켜진 WebView 는 `ACTION_OPEN_DOCUMENT` 를 지어 고른 파일에 쓰기
+        // 허가까지 붙인다. `ACTION_GET_CONTENT` 는 읽기만 준다 — 플랫폼·WebView 의 판과 상관없이 같은 창이다.
+        val types = BrowserActivityFileModes.mimeTypes(params.acceptTypes?.toList().orEmpty()) {
+            android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(it)
+        }
+        val intent = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType(types.singleOrNull() ?: "*/*")
+        if (types.size > 1) intent.putExtra(Intent.EXTRA_MIME_TYPES, types.toTypedArray())
+        if (BrowserActivityFileModes.isMultiple(params.mode)) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         return try {
-            startActivityForResult(params.createIntent(), REQ_FILES)
+            startActivityForResult(intent, REQ_FILES)
             true
         } catch (e: ActivityNotFoundException) {
             fileCallback = null
@@ -3493,9 +3622,13 @@ class BrowserActivity : Activity(), PageHost {
         if (requestCode == REQ_FILES) {
             // 고르는 앱이 돌려준 주소 가운데 `content:` 만 쪽에 넘긴다 — `file:` 로 이 앱 안의 파일(쿠키·설정)을 가리켜 돌려주면 쪽에 올라간다.
             // 지금의 고르는 앱(문서 UI·사진 고르기)은 `content:` 만 준다. 남은 것이 없으면 고르지 않은 것으로(null).
-            val picked = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
-                ?.filter { it.scheme.equals("content", ignoreCase = true) }
-                ?.takeIf { it.isNotEmpty() }
+            // 여럿을 고르면 클립에, 하나면 data 에 온다(창을 앱이 지으므로 결과도 앱이 읽는다).
+            val uris = ArrayList<Uri>()
+            if (resultCode == RESULT_OK && data != null) {
+                data.clipData?.let { clip -> for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { uris.add(it) } }
+                data.data?.let { if (it !in uris) uris.add(it) }
+            }
+            val picked = uris.filter { it.scheme.equals("content", ignoreCase = true) }.takeIf { it.isNotEmpty() }
             fileCallback?.onReceiveValue(picked?.toTypedArray())
             fileCallback = null
             return
@@ -3674,6 +3807,7 @@ class BrowserActivity : Activity(), PageHost {
         const val REQ_FILES = 10
         const val REQ_NOTIFICATIONS = 11
         const val REQ_LIBRARY = 12
+        const val REQ_LOCAL_NETWORK = 13
         const val M_BACK = 1
         const val M_FORWARD = 2
         const val M_NEW_TAB = 3

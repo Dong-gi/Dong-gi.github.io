@@ -11,7 +11,7 @@ android {
         // Android 16 부터(2026-11-21 — 사용자의 메인 폰이 16 이 됐다. 옛 12 폰은 마지막 0.9.0 릴리스를 그대로 쓴다).
         minSdk = 36
         // 반드시 적는다 — 없으면 AGP 9 가 조용히 compileSdk(37)로 채운다(iroiro-viewer 의 함정 표).
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 10
         versionName = "1.0.0"
     }

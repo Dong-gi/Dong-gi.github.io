@@ -223,7 +223,7 @@ class ScreenFixesTest {
         assertTrue(find.contains("if (event == null || event.action == KeyEvent.ACTION_DOWN) current?.webView?.findNext(true)"))
         // 파일 고르기의 결과는 content: 만 쪽에 넘긴다.
         val result = body(activity, "override fun onActivityResult(")
-        assertTrue(result.contains("?.filter { it.scheme.equals(\"content\", ignoreCase = true) }"))
+        assertTrue(result.contains("uris.filter { it.scheme.equals(\"content\", ignoreCase = true) }"))
         assertFalse(result.contains("onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))"))
         // 화면을 다시 지을 때 빌려 둔 이웃 탭의 WebView 를 돌려주고, 치던 자리를 되돌린다.
         val rebuild = body(activity, "private fun rebuildUi(")

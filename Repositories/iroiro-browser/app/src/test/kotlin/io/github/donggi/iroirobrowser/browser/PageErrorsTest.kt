@@ -184,4 +184,65 @@ class PageErrorsTest {
         assertTrue(PageErrors.replaces(null, sameUrl = false, new = unknown))
         assertTrue(PageErrors.replaces(cert, sameUrl = true, new = relay))
     }
+
+    @Test
+    fun 로컬_망_권한_없이_사설망으로_바로_간_연결의_실패는_권한이_까닭이다() {
+        val url = "http://192.168.0.1/"
+        fun blocked(source: Source, proxyOn: Boolean = true, phase: Phase = Phase.OK) =
+            PageErrors.verdict(source, url, proxyOn, phase, localBlocked = true).reason
+        // 시스템이 말없이 막는다 — 시간 초과·연결 실패·모르는 오류로만 보인다. `.local` 이름은 풀이부터 막힌다.
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_CONNECTION_TIMED_OUT", -8)))
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_TIMED_OUT", -8)))
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_CONNECTION_REFUSED", -6)))
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_ADDRESS_UNREACHABLE", -6)))
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_NAME_NOT_RESOLVED", -2)))
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_SOMETHING_NEW", -1)))
+        // 프록시를 껐어도, 길이 망가진 상태여도 같다 — 바로 가는 연결이라 길과 상관이 없다.
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_CONNECTION_TIMED_OUT", -8), proxyOn = false))
+        assertEquals(Reason.LOCAL_NETWORK, blocked(net("net::ERR_CONNECTION_TIMED_OUT", -8), phase = Phase.UNREACHABLE))
+    }
+
+    @Test
+    fun 연결을_맺은_뒤의_실패는_로컬_망_권한을_탓하지_않는다() {
+        val url = "https://192.168.0.1/"
+        fun blocked(source: Source) = PageErrors.verdict(source, url, true, Phase.OK, localBlocked = true).reason
+        assertEquals(Reason.CERTIFICATE, blocked(net("net::ERR_CERT_AUTHORITY_INVALID", -11)))
+        assertEquals(Reason.CERTIFICATE, blocked(Source.Certificate))
+        assertEquals(Reason.TLS, blocked(net("net::ERR_SSL_PROTOCOL_ERROR", -11)))
+        assertEquals(Reason.REDIRECTS, blocked(net("net::ERR_TOO_MANY_REDIRECTS", -9)))
+        assertEquals(Reason.SITE_ERROR, blocked(net("net::ERR_EMPTY_RESPONSE", -1)))
+        assertEquals(Reason.RENDERER_CRASHED, blocked(Source.Renderer(crashed = true)))
+    }
+
+    @Test
+    fun 로컬_망_권한이_있으면_예전처럼_고른다() {
+        val url = "http://192.168.0.1/"
+        assertEquals(Reason.TIMEOUT, PageErrors.verdict(net("net::ERR_CONNECTION_TIMED_OUT", -8), url, false, Phase.OK).reason)
+        assertEquals(Reason.TIMEOUT, PageErrors.verdict(net("net::ERR_CONNECTION_TIMED_OUT", -8), url, false, Phase.OK, localBlocked = false).reason)
+        // 권한을 탓하던 오류는 권한이 생긴 뒤의 실패(여느 까닭)로 바뀐다 — 까닭이 '모름' 이 아니므로.
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.LOCAL_NETWORK), true, PageErrors.Verdict(Reason.TIMEOUT)))
+    }
+
+    @Test
+    fun 인증서_오류_뒤의_뭉뚱그린_오류는_권한으로_읽혀도_덮지_않는다() {
+        val local = PageErrors.Verdict(Reason.LOCAL_NETWORK)
+        // 권한 없이도 닿는 길(VPN)의 사설망 https — 인증서 오류 뒤에 WebView 가 덧붙이는 오류가 '권한' 덮개로 바꾸지 않게.
+        assertFalse(PageErrors.replaces(PageErrors.Verdict(Reason.CERTIFICATE), true, local))
+        assertFalse(PageErrors.replaces(PageErrors.Verdict(Reason.TLS), true, local))
+        assertFalse(PageErrors.replaces(PageErrors.Verdict(Reason.REDIRECTS), true, local))
+        assertFalse(PageErrors.replaces(PageErrors.Verdict(Reason.SITE_ERROR), true, local))
+        assertFalse(PageErrors.replaces(PageErrors.Verdict(Reason.PROXY_REFUSED), true, local))
+        assertFalse(PageErrors.replaces(PageErrors.Verdict(Reason.RELAY_ERROR), true, local))
+        // 다른 주소의 것이거나 앞 까닭이 연결 전의 것이면 바꾼다.
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.CERTIFICATE), false, local))
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.TIMEOUT), true, local))
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.UNKNOWN), true, local))
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.CONNECTION), true, local))
+        // 망을 켜고·렌더러가 죽은 뒤 다시 시도한 것이 권한에 막혔으면 [권한 허용] 이 나와야 한다.
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.OFFLINE), true, local))
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.RENDERER_CRASHED), true, local))
+        assertTrue(PageErrors.replaces(PageErrors.Verdict(Reason.RENDERER_KILLED), true, local))
+        assertTrue(PageErrors.replaces(local, true, local))
+        assertTrue(PageErrors.replaces(null, true, local))
+    }
 }

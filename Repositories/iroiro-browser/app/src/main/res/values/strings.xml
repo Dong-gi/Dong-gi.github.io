@@ -240,6 +240,11 @@
     <string name="cover_title_renderer">이 탭의 화면이 멈췄습니다</string>
     <string name="cover_retry">다시 시도</string>
     <string name="cover_retrying">다시 여는 중…</string>
+    <string name="cover_local_network">로컬 망 권한이 없어 사설망의 이 주소를 열 수 없습니다.</string>
+    <string name="cover_local_network_allow">권한 허용</string>
+    <string name="local_network_denied">로컬 망 권한이 없습니다 — 앱 설정 › 권한에서 근처 기기를 허용하세요.</string>
+    <string name="file_access_refused">이 브라우저는 페이지에 폴더나 저장할 파일을 내어 주지 않습니다.</string>
+    <string name="local_network_settings">앱 설정</string>
     <string name="cover_close">덮개 닫기 — 아래의 페이지 보기</string>
     <string name="cover_detail_relay">중계: %1$s</string>
     <string name="cover_detail_proxy">프록시 서버: %1$s</string>

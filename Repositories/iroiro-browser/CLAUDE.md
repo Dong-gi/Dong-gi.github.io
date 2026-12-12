@@ -58,8 +58,7 @@
   `onTimeout`), mediaPlayback·specialUse 는 시한 없음, 내보낸 것과 명시적 인텐트(14 'safer intents' — 내부 서비스·화면은 모두 명시적이고 내보내지 않는다),
   예측 뒤로 가기(16 — targetSdk 36 이면 `onBackPressed`·KEYCODE_BACK 이 오지 않는다. 이 앱은 처음부터 콜백이다), 엣지 투 엣지 강제(15)와 16 의
   `windowOptOutEdgeToEdgeEnforcement` 무효(이 앱은 쓰지 않았다).
-- **보고만** — ① **로컬 망 보호**: targetSdk 36 에서는 강제되지 않는다(문서 — 17(API 37) 부터, `ACCESS_LOCAL_NETWORK`). targetSdk 를 37 로 올리면 테더
-  서버가 **들어오는 연결을 받는 것**과 앱의 HTTP·WebView 가 사설망에 닿는 것(예외 규칙의 사설망)에 그 권한이 든다 — 올릴 때 함께 정한다. ② **노치 모드**:
+- **보고만** — ① **로컬 망 보호**: 17(API 37) 부터, `ACCESS_LOCAL_NETWORK` — 12-12 에 targetSdk 를 37 로 올리며 넣었다(아래 '툴체인' 의 'targetSdk 37(Android 17)'). ② **노치 모드**:
   15 부터(targetSdk 35+) 창이 아닌 화면의 `SHORT_EDGES`·`DEFAULT` 는 `ALWAYS` 로 읽힌다 — 전체 화면 영상 동안 노치 모드를 기본값으로 돌리는 것
   (아래 '전체 화면' 표)은 듣지 않는다(영상이 노치 자리까지 그려질 수 있다 — 이 AVD 에는 노치가 없어 보지 못했다, 0.9.0 도 15 이상 폰에서는 같았다).
   ③ **Wi-Fi 잠금**: 14 부터 `WIFI_MODE_FULL_HIGH_PERF` 는 `LOW_LATENCY` 로 바뀌고 앞에 있고 화면이 켜진 동안만 듣는다 — 뒤에서 재생 잇기의 Wi-Fi 잠금은
@@ -82,7 +81,7 @@ dpi·RAM 4 GB, 노치 없음)을 손으로 지었다. 그 이미지의 WebView �
 | 무엇 | 결정 |
 |---|---|
 | 앱 | 뷰어와 **따로 된 앱**, `Repositories/iroiro-browser`, 이름 Web, 웹 브라우저 느낌의 아이콘 |
-| 의존·권한 | 의존은 `androidx.webkit` 1.17.1·`androidx.media3:media3-extractor` 1.11.1 둘(**승인**). 폰의 Android System WebView 는 늘 최신. 권한 — `INTERNET`·알림·포그라운드 서비스(`dataSync`·`mediaPlayback`·테더의 `specialUse`)·`ACCESS_NETWORK_STATE`(보통 권한 — JobScheduler)·`WAKE_LOCK`(보통 권한 — 뒤에서 재생 잇기), 테더링의 Wi-Fi 상태 읽기·바꾸기·근처 기기(`neverForLocation`). **위치 권한은 없다**(1.0.0 에서 걷었다) — 아래 '테더링' 의 '권한' |
+| 의존·권한 | 의존은 `androidx.webkit` 1.17.1·`androidx.media3:media3-extractor` 1.11.1 둘(**승인**). 폰의 Android System WebView 는 늘 최신. 권한 — `INTERNET`·알림·포그라운드 서비스(`dataSync`·`mediaPlayback`·테더의 `specialUse`)·`ACCESS_NETWORK_STATE`(보통 권한 — JobScheduler)·`WAKE_LOCK`(보통 권한 — 뒤에서 재생 잇기), 테더링의 Wi-Fi 상태 읽기·바꾸기·근처 기기(`neverForLocation`), **로컬 망**(`ACCESS_LOCAL_NETWORK` — Android 17 부터, 12-12: 테더링과 사설망의 주소를 바로 열 때). **위치 권한은 없다**(1.0.0 에서 걷었다) — 아래 '테더링' 의 '권한' |
 | 길 | **중계 하나로** — WebView·내려받기·출구 확인이 모두 앱 안 중계(`LocalRelay`)를 거친다(예외 규칙에 든 주소만 바로). 원격 계정은 중계만 안다 |
 | DNS 미리 찾기 누출 | **감수한다**(앱 전용 VPN 으로만 막을 수 있다 — 하지 않는다). 연결 상태 대화가 그 사실과 '개인 DNS' 를 알린다 |
 | 세이프 브라우징 | **쓰지 않는다**(Play 서비스가 프록시 밖에서 묻는다) — 설정과 매니페스트 meta-data 둘 다 끈다 |
@@ -140,7 +139,7 @@ dpi·RAM 4 GB, 노치 없음)을 손으로 지었다. 그 이미지의 WebView �
 ## 툴체인과 확인 명령 — AGP 는 iroiro-viewer 와 같고 Gradle·Kotlin 은 앞선다
 
 Gradle **9.8.2**(2026-12-12 에 올렸다 — 배포본의 SHA-256 을 래퍼 설정에 고정한다, 래퍼 jar 는 Gradle 이 낸 체크섬과 같다. viewer 는 아직 Gradle 9.6.0·Kotlin 2.3.20 — Kotlin 2.4 부터 JVM 모듈의 이름이 `iroiro-browser_core` 꼴로 바뀌지만 그 이름에 기대는 곳은 없다), AGP 9.4.1, **내장 Kotlin** **2.4.21**(같은 날 2.3.20 에서 — `android.builtInKotlin=true` — 외부 `org.jetbrains.kotlin.android` 를
-적용하면 AGP 9.4 의 새 DSL 과 충돌해 설정이 죽는다), JBR 21, compileSdk 37, **targetSdk 36 을 반드시 적는다**(없으면 AGP 9 가 조용히 37 로
+적용하면 AGP 9.4 의 새 DSL 과 충돌해 설정이 죽는다), JBR 21, compileSdk 37, **targetSdk 37**(2026-12-12 에 36 에서 — 아래 'targetSdk 37(Android 17)'. 값은 늘 적는다 — 없으면 AGP 9 가 조용히
 채운다), **minSdk 36**(1.0.0 부터 — 앞은 31), Java 17(순수 JVM 모듈은 `jvmToolchain` 을 쓰지 않는다 — JDK 17 을 따로 내려받게 된다. 바이트코드만 17). **configuration
 cache 를 껐다** — 디버그 빌드가 시험 CA 파일이 있는지로 네트워크 보안 설정을 고른다(`app/build.gradle.kts` 의 manifestPlaceholders). 캐시가
 켜져 있으면 인증서를 만든 뒤에도 옛 판단이 남는다.
@@ -163,31 +162,100 @@ export JAVA_HOME="$HOME/.gradle/jdks/jetbrains_s_r_o_-21-amd64-windows.2"
 모듈만 보고 `checkDependencies` 를 켜도 JVM 모듈은 보지 않았다(되돌려 확인했다). 이 도구는 컴파일된 클래스의 상수 풀에서 `java/…`·`javax/…`
 참조를 모아 SDK 의 `api-versions.xml`(lint 가 쓰는 표)과 견준다 — minSdk 31 때 같은 결함 둘(`URLEncoder`·`readNBytes`)을 되돌려 넣으면 둘 다 잡았다(36 에서는 둘 다 있는 API 다).
 
-lint 가 알리는 새 판(2026-12-12 — Gradle 9.9.4·Kotlin 2.5.0·AGP 9.5.3·androidx.webkit 1.18.0, 그리고 targetSdk 37 — `--offline` 이면 뜨지 않을 수 있다)은 그대로 둔다(올리려면 내려받기 승인이 필요하다 — 12-12 의 승인은 Gradle 9.8·Kotlin 2.4·targetSdk 37 까지였다). **targetSdk 37 은 아직 올리지 않았다** — 아래 'targetSdk 37(Android 17)로 올리려면'. `MissingOnRenderProcessGone`(androidx.webkit 1.17 의 lint)은
+lint 가 알리는 새 판(2026-12-12 — Gradle 9.9.4·Kotlin 2.5.0·AGP 9.5.3·androidx.webkit 1.18.0 — `--offline` 이면 뜨지 않을 수 있다)은 그대로 둔다(올리려면 내려받기 승인이 필요하다 — 12-12 의 승인은 Gradle 9.8·Kotlin 2.4·targetSdk 37 까지였다). `MissingOnRenderProcessGone`(androidx.webkit 1.17 의 lint)은
 **오탐**이라 막았다 — Kotlin 의 상위 생성자 호출 `WebViewClient()` 을 맨 WebViewClient 를 만드는 것으로 읽는다(세 클래스 모두
 `onRenderProcessGone` 을 구현하고 true 를 돌려준다). 뒤로는 플랫폼의 `OnBackInvokedCallback` 하나다(1.0.0 — 12 의 `onBackPressed` 갈래와 그
 `GestureBackNavigation` 막기를 걷었다. AndroidX 의 디스패처는 새 의존이다). AAPT2 데몬이 한 번 'Universal C Runtime' 을 탓하며 못 뜬 적이 있다 — 다시 돌리면 된다.
 
-### targetSdk 37(Android 17)로 올리려면 (2026-12-12 조사 — 문서로 본 것, 기기에서 본 것은 없다)
+### targetSdk 37(Android 17) (2026-12-12 — 문서대로 지었다, **17 기기에서 본 것은 없다**)
 
-Gradle 9.8.2·Kotlin 2.4.21 에서 `targetSdk = 37` 은 빌드·시험·lint 를 통과한다. 올리지 않은 까닭은 **Android 17 기기에서 달라지는 동작을 확인할
-에뮬레이터 이미지가 없어서**다(SDK 에 API 36 이미지뿐 — 받으려면 승인). 사용자의 폰이 16 인 동안은 targetSdk 가 37 이어도 달라지는 것이 없다.
+사용자 결정(12-12): Android 17 에뮬레이터 이미지를 받지 않고 **문서에 적힌 대로** 짓고 올린다. 로컬 망 권한의 코드는 16 에서 아무것도 하지 않는다 —
+아래 표는 폰이 17 이 된 뒤의 일이고, 그때 '17 에서 볼 것' 을 본다(SDK 에 API 36 이미지뿐이다 — 17 이미지는 받으려면 승인).
 
-| 17 에서 달라지는 것(targetSdk 37) | 이 앱 | 할 일 |
+**16 에서도 targetSdk 37 이 켜는 것이 있다**(독립 검토 12-12 — 플랫폼의 판마다 다르다. 그 기기에서 무엇이 걸리는지는 `adb shell dumpsys platform_compat` 의
+`enableSinceTargetSdk=37` 줄).
+- 에뮬레이터(36.0)에서 37 로 걸리는 것은 셋뿐이고 이 앱에 닿지 않는다(RenderScript·`INTERNET` 없는 앱의 망 막기·Wear). 로컬 망(`RESTRICT_LOCAL_NETWORK`)은
+  `disabled` — 16 에서는 targetSdk 와 상관없이 막지 않는다.
+- **36.1 의 SDK 소스에는 셋이 더 있다**(`@EnabledAfter(BAKLAVA)` — 사용자의 폰이 36.1 이면 이 판을 깔 때 켜진다. 36.0 에서는 둘째·셋째가 이미 36 부터였다):
+  ① **인증서 투명성 기본 켬**(`NetworkSecurityConfig` — conscrypt 의 깃발과 함께, 깃발이 켜져 있는지는 모른다): 중계 → 사용자의 프록시와 앱의 https 가 SCT 를
+  요구받는다. 프록시의 인증서는 certbot(Let's Encrypt)의 것이라 통과할 것으로 본다(추론). **폰에 깐 직후 프록시가 붙는지 본다** — 모든 쪽이 '끊김' 이면
+  이것부터 의심하고 `nsc_release.xml` 의 base-config 에 `<certificateTransparency enabled="false"/>`. 실험실의 시험 CA(`nsc_lab.xml`)는 SCT 가 없어 36.1 이미지에서는
+  실험실의 중계가 깨질 수 있다. ② **WebView 의 UA 줄이기**(`ENABLE_USER_AGENT_REDUCTION`) — 이 앱은 UA 를 스스로 정해 탭에는 닿지 않고(크롬 판을 읽는
+  `Chrome/<수>.` 는 줄인 꼴에도 있다), 덮지 못하던 서비스 워커의 UA 가 줄인 꼴이 된다. ③ **File System Access**(`ENABLE_FILE_SYSTEM_ACCESS`) — 쪽의
+  `showDirectoryPicker`·`showSaveFilePicker`·`showOpenFilePicker` 가 파일 고르기(`onShowFileChooser`)로 오고, WebView 가 지어 주는 인텐트(`createIntent()`)가
+  `ACTION_GET_CONTENT` 에서 `ACTION_OPEN_DOCUMENT` 로 바뀐다(`WebChromeClient` 의 Javadoc — 고른 파일에 쓰기 허가까지 붙는다). **쪽에 주는 것은 고른 파일
+  읽기뿐으로 둔다**(독립 검토의 재확인): ㉠ 폴더(mode 2)·저장(mode 3)·모르는 mode 는 창을 띄우지 않고 거절한다(`BrowserActivityFileModes.isPlainOpen` — 토스트
+  '이 브라우저는 페이지에 폴더나 저장할 파일을 내어 주지 않습니다'. 폴더째 올리는 입력 `webkitdirectory` 도 같은 mode 로 와 거절될 것으로 본다 — 추측. 받을지는
+  '사용자가 정할 것'). ㉡ '열기'(mode 0·1 — `<input type=file>` 과 `showOpenFilePicker`)의 **고르는 창은 앱이 짓는다** — `createIntent()` 를 쓰지 않고
+  `ACTION_GET_CONTENT`(읽기만 준다)에 `accept` 를 MIME 형식으로(확장자 꼴은 `MimeTypeMap` 으로, 하나라도 읽지 못하면 거르지 않는다 — `mimeTypes`), `multiple` 이면
+  여럿 고르기. 결과도 앱이 읽는다(클립·data 가운데 `content:` 만). **그래서 16 폰에서도 파일 고르기가 이 판부터 조금 다를 수 있다** — 창은 예전과 같은 것이되
+  여러 형식·확장자 꼴의 `accept` 가 걸러지고 여럿 고르기가 된다(예전 것은 첫 형식 하나만 넘긴 것으로 기억한다 — 사용자 폰의 최신 WebView 가 이미 그랬는지는
+  모른다), 폴더째 올리는 입력은 거절된다(㉠ — 예전에는 창이 떴을 것이다, 추측). 에뮬레이터에서는 그 두 함수가 없어(WebView 133·
+  평문 http 의 시험 쪽) **거절하는 갈래와 `showOpenFilePicker` 는 기기에서 보지 못했다** — https 쪽에서 볼 것: 거절의 토스트, `showOpenFilePicker` 로 받은 핸들에
+  쓸 수 없는가, `webkitdirectory` 가 어떤 mode 로 오는가.
+
+| 17 에서 달라지는 것(targetSdk 37) | 이 앱 | 한 것 |
 |---|---|---|
-| **로컬 망 보호** — `ACCESS_LOCAL_NETWORK`(런타임 권한, 묶음은 '근처 기기'. API 37 에 새로 생겼다 — 36 에는 상수가 없다). 사설망·링크 로컬·멀티캐스트로 나가는 TCP·UDP 와 **들어오는 연결 받기**, `.local` 이름 풀이에 든다. WebView 의 사설망 요청도 앱의 권한을 따른다. 없으면 TCP 는 조용히 시간 초과, UDP 는 EPERM | **테더링**(핫스팟 손님의 들어오는 연결 — 권한이 없으면 폰은 멀쩡해 보이는데 PC 만 붙지 못한다)과 **예외 규칙으로 바로 여는 사설망 주소**(WebView·내려받기). 127.0.0.1 의 중계는 대상이 아니라고 본다(문서의 범위에 루프백이 없다 — 명문은 아니고 정의와 AOSP 소스로 한 추론) | 매니페스트에 권한(targetSdk 를 올리는 커밋에 함께 — 36 이하에서는 선언하지 말라고 문서가 적는다). 요청·검사는 모두 `SDK_INT >= 37` 로 가른다. 테더링 켜기에서 근처 기기 권한과 함께(같은 묶음이라 이미 허용했으면 묻지 않는다), 브라우저는 사설망 주소를 주 틀로 처음 열 때. 거절이면 시간 초과를 기다리지 않고 덮개에 까닭 |
-| **뒤에서 소리 내기** — 뒤에서 재생하려면 '사용 중' 능력이 있는 포그라운드 서비스가 서 있어야 한다. 아니면 **말없이 무음**(모든 앱에도 약한 판이 걸린다) | 뒤에서 재생 잇기 — 서비스는 뒤로 가는 순간에 선다. 화면을 꺼서 뒤로 가는 경우는 모른다 | 17 기기에서 확인(홈·화면 끔·다른 탭, 멈춘 뒤 다시 틀기). 문서의 권고는 앞에 있을 때 미리 세우는 것 — 지금 설계('뒤에 있을 때만 알림')와 맞선다 |
-| **인증서 투명성(CT) 기본 켬**·ECH | 중계 → 사용자의 프록시(TLS)와 앱의 https. 공인 인증서면 통과할 것으로 본다 | 실제 프록시로 확인(사용자). 문제면 네트워크 보안 설정에서 끈다 |
+| **로컬 망 보호** — `ACCESS_LOCAL_NETWORK`(런타임 권한, 묶음은 '근처 기기'. API 37 에 새로 생겼다 — 36 에는 상수가 없다). 사설망·링크 로컬·멀티캐스트로 나가는 TCP·UDP 와 **들어오는 연결 받기**, `.local` 이름 풀이에 든다(Wi-Fi·이더넷으로 나갈 때 — 셀룰러·VPN 은 아니다). WebView 의 사설망 요청도 앱의 권한을 따른다. 없으면 TCP 는 조용히 시간 초과, UDP 는 EPERM — 앱은 막힌 까닭을 읽을 수 없다 | **테더링**(핫스팟 손님의 들어오는 연결 — 권한이 없으면 폰은 멀쩡해 보이는데 PC 만 붙지 못한다)과 **바로 여는 사설망 주소**(프록시를 껐거나 예외 규칙에 든 주소 — WebView·내려받기). 프록시로 가는 요청과 127.0.0.1 의 중계는 대상이 아니라고 본다(문서의 범위에 루프백이 없다 — 명문은 아니고 정의와 AOSP 소스로 한 추론) | 아래 '로컬 망 권한 — 지은 것' |
+| **뒤에서 소리 내기** — 뒤에서 재생하려면 '사용 중' 능력이 있는 포그라운드 서비스가 서 있어야 한다. 아니면 **말없이 무음**(모든 앱에도 약한 판이 걸린다) | 뒤에서 재생 잇기 — 서비스는 뒤로 가는 순간에 선다. 화면을 꺼서 뒤로 가는 경우는 모른다 | **고치지 않았다** — 17 기기에서 본다. 문서의 권고는 앞에 있을 때 미리 세우는 것인데 지금 설계('뒤에 있을 때만 알림')와 맞선다 |
+| **인증서 투명성(CT) 기본 켬**·ECH | 중계 → 사용자의 프록시(TLS)와 앱의 https. 공인 인증서면 통과할 것으로 본다. CT 는 16(36.1)에서도 켜질 수 있다 — 위 | 고치지 않았다 — 문제면 네트워크 보안 설정에서 끈다(`<certificateTransparency enabled="false"/>`·`<domainEncryption mode="disabled"/>`) |
 
 닿지 않는다고 본 것 — 포그라운드 서비스의 종류·시한(17 에 새 변경 없음), 큰 화면의 방향 고정 무시(폰은 예외), 뒤에서 띄우기(`IntentSender` 를 쓰지 않는다), 알림의
-사용자 지정 뷰, 타일·MediaStore·SAF·예측 뒤로 가기·16 KB. 실험실: 17 + targetSdk 37 에서는 에뮬레이터의 `10.0.2.2`(10/8)에도 그 권한이 든다.
+사용자 지정 뷰, 타일·MediaStore·SAF·예측 뒤로 가기·16 KB.
+
+**로컬 망 권한 — 지은 것.**
+- **매니페스트**: `<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />`(깃발·판 제한 없이 — 문서의 꼴. 16 에는 없는 권한이라 그 기기에서는
+  선언이 무시된다 — `dumpsys package` 의 '요청한 권한' 에만 나오고 런타임 권한의 상태(허용·거절)가 없다, 에뮬레이터. 설정의 앱 정보 화면은 보지 않았다).
+- **모든 검사는 `SDK_INT >= 37` 로 가른다.** 16 에서 그 권한을 청하면 곧바로 거절로 돌아온다 — 꼭 있어야 하는 것으로 치면 지금 폰에서 테더링이 켜지지 않는다.
+  이름은 글자로 둔다(플랫폼의 상수는 API 37 의 것 — lint `InlinedApi` 를 비킨다). 가르는 수는 시험이 본다(`enforced(36)`·`required(36)`).
+- **테더링**(`TetherPermissions.required(sdk)`): 17 부터 꼭 있어야 하는 것이 근처 기기 + 로컬 망 둘. '테더링 켜기' 가 함께 청하고(같은 묶음이라 창은 하나, 근처
+  기기를 이미 허용했으면 묻지 않고 허용된다 — 문서), 없으면 켜지 않는다(지금의 '근처 기기' 안내 그대로 — 설정에서는 묶음째 켜고 끈다). 타일은 예전처럼 없으면
+  테더 화면을 연다 — 폰이 17 로 오른 뒤 첫 번째는 테더 화면을 거친다. 테더의 코드는 주 프로세스의 것을 가져올 수 없어 이름을 따로 든다(시험이 둘이 같은지 본다).
+- **브라우저**(`proxy/LocalNetworkPermission`·`core/LocalNetwork`): 주소가 **로컬 망 후보**(`LocalNetwork.isCandidate` — 사설망·링크 로컬·통신사 공유 주소
+  100.64/10·멀티캐스트·고유 로컬 IPv6 의 IP 글자, `.local`·`.internal`·`.lan`·`.home.arpa` 로 끝나는 이름, 점 없는 이름. 루프백은 아니다. 이름을 풀지 않는다)이고
+  길이 **바로**(`httpRoute()` 가 그 주소에 `NO_PROXY` — 프록시를 껐거나 예외 규칙에 들었다)인데 권한이 없을 때:
+  - **탐색이 시작될 때 한 번 묻는다**(`askLocalNetworkOnce` — 탐색 알림의 시작·넘겨주기에서, 지금 탭의 주 문서, 화면이 사는 동안 한 번). '쪽을 열기 시작함'
+    (`onPageStarted`)은 커밋 때 오는 것으로 보는데 막힌 연결은 시간 초과까지 커밋되지 않는다 — 그것을 기다리면 덮개와 같은 때에야 묻는다(독립 검토). **쪽이
+    일으킨 탐색(`wasInitiatedByPage` — 고리·스크립트의 이동)에는 묻지 않는다** — 남의 쪽이 주 틀을 사설망으로 넘겨 권한 창을 띄우지 못하게(그때는 덮개의
+    단추로. 그 값은 한 탐색 동안 바뀌지 않으므로 **사용자가 연 주소를 서버가 사설망으로 넘겨준 것에는 묻는다** — 받아들였다, 화면이 사는 동안 한 번).
+    **탐색은 막지 않는다** — 후보일 뿐이다(VPN·셀룰러로 가는 사설망 주소는 권한 없이 열린다). 허용되면 그 탭을 다시 연다(`reopenAfterLocalNetworkGrant`)
+    — 그새 실패했으면(덮개를 닫았어도) 다시 시도와 같은 길로, 아직 걸려 있으면 **물은 탐색의 주소**(`localNetworkUrl` — `tab.url` 이 아니다: 그것을 탐색 전에
+    바꾸는 곳은 `load()` 뿐이라 새로 고침·되살리기에서는 앞 쪽의 주소이고 넘겨주기에서는 처음 연 주소다)를 다시 열고, 새로 고침·접힌 탭 되살리기였으면 새로 고침으로. 묻는 사이에
+    그 탭에 새 문서가 커밋됐거나(권한 없이도 닿았다) 다른 탐색이 시작됐으면 그대로 둔다. **뒤로·앞으로에서 물었으면 다시 열지 않는다**(주소를 새로 열면
+    기록의 자리가 바뀐다 — 걸린 탐색이 시간 초과로 끝나면 덮개의 [다시 시도]). 탐색 알림을 모르는 WebView 에서는 스스로 묻지 않는다.
+  - **열지 못하면 덮개가 까닭을 권한으로 고른다**(`PageErrors.Reason.LOCAL_NETWORK` — 연결을 맺지 못한 꼴(시간 초과·연결 실패·이름 풀이·모름)일 때만. 인증서·TLS·
+    사이트의 답은 연결이 맺어진 것이라 그대로 — 그런 오류(인증서·TLS·넘겨주기·사이트의 답)와 중계·프록시의 것 뒤에 덧붙는 뭉뚱그린 오류가 '권한' 으로 읽혀도
+    덮지 않는다. 오프라인·렌더러 오류는 덮는다 — 망을 켜고 다시 시도한 것이 권한에 막혔을 수 있다, `replaces`). 덮개의 단추가 [다시
+    시도] 대신 **[권한 허용]** — 허용되면 다시 열고, 거절이면 '앱 설정' 으로 가는 알림 줄(시스템이 더는 묻지 않는 상태에서도 갇히지 않게).
+    권한을 허용한 뒤의 실패는 앞의 '권한' 오류를 덮는다(`PageError.localBlocked` 가 다르면 바꾼다).
+  - 예외 규칙을 저장할 때는 묻지 않는다(기본 예외에 사설망이 이미 있어 저장마다 묻게 된다).
+- **하지 않은 것**: 앱의 HTTP(내려받기·HLS·미리 읽기)가 권한 없이 사설망으로 바로 갈 때 곧바로 실패시키기 — 지금은 연결 시간 초과로 끝난다(쪽을 먼저 열면 거기서
+  묻는다). 하위 요청(쪽 안의 사설망 자원)에서 묻기. 프록시 서버 자체가 사설망 주소에 있을 때(중계의 연결에 권한이 든다 — 상태 글은 '끊김'). 후보의 이름
+  밖에서 사설망으로 풀리는 이름(사내 도메인 등)과 같은 /64 의 공인 IPv6(문서의 '직접 연결된 경로')은 알아보지 못한다 — 그런 주소는 시간 초과 덮개와 [다시 시도] 만
+  나오고 권한으로 가는 길이 없다(앱 설정에서 '근처 기기' 를 켜야 한다).
+
+**에뮬레이터(Android 16 — 36.0, 릴리스 판)에서 본 것**(12-12): targetSdk 37 인 채 깔리고 뜬다, `dumpsys package` 의 요청한 권한에 로컬 망이 있고 런타임
+권한의 상태는 없다(그 기기에 없는 권한) — 묻지 않는다, 사설망 주소(`10.0.2.2`)를 프록시 끈 채 바로 연다, 타일로 테더링을 켜고 끈다(근처 기기 하나로 그룹이
+선다 — 검토의 고침을 넣기 전의 판으로 봤다, 그 뒤 테더의 코드는 주석만 바뀌었다). 파일 고르기(마지막 판) — `<input type=file>` 과
+`multiple accept="image/*,.pdf,.txt"`: 문서 UI 가 뜨고, 둘째는 여럿 고르기가 되며, 고른 파일을 쪽이 끝까지 읽는다.
+
+**17 에서 볼 것**(이미지나 폰이 생기면 — 위에서부터).
+1. 권한 없이 127.0.0.1 의 중계가 도는가(쪽이 프록시로 열리는가) — 가장 먼저.
+2. 테더링: 근처 기기만 허용된 채 '테더링 켜기' → 묻지 않고 로컬 망이 허용되는가, PC 가 붙는가(실제 연결은 사용자). 권한을 끈 채 타일.
+3. 사설망 주소를 바로 열 때 — 주소창으로 열면 곧바로 묻는가(탐색 알림의 시작), 허용하면 걸려 있던 쪽이 다시 열리는가(새로 고침·접힌 탭 되살리기·사설망으로
+   넘겨준 주소에서 물었을 때도 — `wasInitiatedByPage`·`isReload`·`isRestore`·`isHistory` 가 실제로 무엇을 주는가), WebView 가 내는 오류 이름과 걸리는
+   시간(덮개가 '권한' 을 고르는가), [권한 허용] 뒤 다시 열림, 두 번 거절한 뒤의 '앱 설정' 줄. 실험실의 `10.0.2.2`(10/8)에도 그 권한이 든다(`pm grant`).
+4. 뒤에서 재생: 홈·화면 끔·다른 탭에서 소리가 이어지는가(`adb shell cmd audio set-enable-hardening enable`, `dumpsys audio` 의 `AudioHardening`), 멈춘 뒤 알림·
+   이어폰으로 다시 틀기, 광고 뒤 다음 영상.
+5. 사용자의 프록시가 CT·ECH 아래에서 붙는가(사용자 — CT 는 16 폰에 이 판을 깐 직후에 먼저 본다, 위 '16 에서도').
+6. 앱 메모리 한도(17 — 모든 앱) 아래에서 살아 있는 탭 여럿과 화면 밖 그리기.
 
 ## 모듈
 
 ```
 core/   JVM. Omnibox(주소창) · Suggester(주소창 제안 — 방문 기록·북마크에서) · SearchEngine(Google 고정) · ProxySettings/Bypass(설정·예외 규칙) ·
         BypassMatcher(앱의 HTTP 가 바로 갈 주소 — 예외 규칙을 크로미움처럼, 모르면 프록시) ·
-        ExitTrace(출구) · ContentDisposition · DownloadNames · SafeFileName · DataUrl · Referrer · IpLiterals · PercentCoding ·
+        ExitTrace(출구) · ContentDisposition · DownloadNames · SafeFileName · DataUrl · Referrer · IpLiterals · LocalNetwork(로컬 망 후보인 주소 — Android 17 의 권한) · PercentCoding ·
         Streams(Long 셈의 범위 읽기·상한까지 읽기 readAll·앞머리만 readHead) · LinkRenewal(만료된 받기를 새 주소로 잇기) · UserAgents(일반화된 UA·데스크톱 사이트) ·
         ClipText(복사한 글의 첫 링크 — '복사한 링크 열기') · LiveTabs(살아 있는 탭 수의 고를 값) · Retention(방문 기록·캐시 보관 기간) ·
         UriRefs(상대 주소를 RFC 3986 대로 풀기·출처 — 재생목록·MPD·쪽의 요청)
@@ -210,14 +278,16 @@ tether/ JVM, 새 의존 없음. 테더링의 서버와 거르개(패키지 tethe
         Passphrases·PassphraseVault(SSID·패스프레이즈 규칙과 보관) · GroupWatch · ChangeCoalescer · LogThrottle · TetherLog. 시험은 루프백만(
         시험 소스의 DevFileServer 는 PC 에서 화면을 보는 개발용 실행기)
 app/    WebApp(설정·길·내려받기·연 사이트 목록을 처음 쓸 때 세운다 — 주 프로세스에서만, 테더 프로세스에서는 WebView 를 끄고 of() 가 던진다) · AppUserAgent(앱이 스스로 내는 요청의 UA)
-        proxy/   NetworkPath(길을 정하는 유일한 곳) · AppRoute(앱의 HTTP 가 홉마다 고르는 길 — 순수) · SettingsStore · SecretBox(기기 키) · NetErrors
+        proxy/   NetworkPath(길을 정하는 유일한 곳) · AppRoute(앱의 HTTP 가 홉마다 고르는 길 — 순수) · SettingsStore · SecretBox(기기 키) · NetErrors ·
+                 LocalNetworkPermission(Android 17 의 로컬 망 권한 — 없는가·그 주소가 사설망으로 바로 가는가)
         crypto/  DeviceKeyCipher(기기 키 AES-256-GCM 잠그기 — 별칭을 받는다, 실패를 잡지 않는다. SecretBox 와 :tether 의 TetherSecret 이 함께)
         browser/ BrowserActivity · Tab · SessionStore · PageClient/PageChrome · WebViews · PageScripts(WebRTC 가드·확대 풀기) · ExternalLinks
         browser/ PageBridge(쪽↔앱 통로 — blob·녹화·가로채기) · BridgeScripts(실행 세계·쪽의 갈고리) · CaptureSessions(가로채기·녹화의 파일)
         browser/ StartPage(새 탭의 시작 화면) · ToolbarGestureLayout(막대의 몸짓) · AddressSuggestions(주소창 제안·인라인 완성)
         browser/ MediaChooser(찾은 미디어의 창들) · MediaProbe(크기·재생목록 미리 읽기 — 내려받기와 같은 길) · CaptureService(녹화·가로채기의 포그라운드 서비스) ·
                  CaptureRegistry(받는 중인 것·되살리기) · CountBadge
-        browser/ ProxyStatus(막대의 상태 글) · PageErrors · ErrorCover('열지 못함' 덮개) · MessageBar · PullToRefresh
+        browser/ ProxyStatus(막대의 상태 글) · PageErrors · ErrorCover('열지 못함' 덮개) · MessageBar · PullToRefresh ·
+                 BrowserActivityFileModes(쪽의 파일 고르기 가운데 받는 것 — '열기' 둘, 고르는 창에 넘길 MIME 형식)
         browser/ SelectionSearch(글 고르기 메뉴의 '검색' — 검색어 다듬기·고른 글을 읽는 실행 세계 스크립트, 메뉴의 줄은 PageWebView 의 SearchItemCallback)
         browser/ ElementPicker·PickOverlay(요소 고르기 — 덮개와 아래 막대) · PickProtocol(고르는 스크립트와 주고받는 꼴)
         browser/ Fullscreen(전체 화면 — EdgeSwipe·BarTimer·FullscreenLayout 판단, TopStrips·BrowserFrame 배치)
@@ -243,7 +313,7 @@ app/    WebApp(설정·길·내려받기·연 사이트 목록을 처음 쓸 때
                  `tether`·기기 키·관리 허용) · SharedFolder(SAF 트리 — DocumentsContract, 섬네일) · TetherPermissions · TetherTexts(기계 말 → 글)
                  assets/tether/fileman.html·fileman.js·fileman.css(파일 서버의 화면)
         setup/   (주 프로세스와 :tether 가 함께) SetupZip(묶음 목록·zip 짓기 — 순수) · SetupFiles(자산 → zip → '내려받기')   assets/setup/proxy-server·tether-pc
-app/src/test/   판단을 떼어 낸 순수 함수의 시험(상태 글·오류 까닭·당김·NetErrors·앱의 HTTP 길(AppRoute)·DownloadCenter·PickProtocol·전체 화면·재생 중 화면 켜 두기·테더의 글과 프로세스 경계·설정 파일 zip·유튜브 광고 가리기와 건너뛰기·갤러리 받기의 판단과 곁의 파일과 배선·뒤에서 재생 잇기·주소창과 탭의 작은 것들·m3u8 열쇠 받기의 글과 배선·내려받기의 홉마다 Referer·WebRTC 가드의 꼴·파일 서버의 화면 자산과 관리 허용 배선·올리기의 덮어쓰기 묻기·휴지통 보관 기간 배선·모든 파일에 적용과 폴더와 같은 이름·화면과 서버가 빼는 글자·이름을 열쇠로 쓰는 맵) — `kotlin("test-junit")`
+app/src/test/   판단을 떼어 낸 순수 함수의 시험(상태 글·오류 까닭·당김·NetErrors·앱의 HTTP 길(AppRoute)·DownloadCenter·PickProtocol·전체 화면·재생 중 화면 켜 두기·테더의 글과 프로세스 경계·설정 파일 zip·유튜브 광고 가리기와 건너뛰기·갤러리 받기의 판단과 곁의 파일과 배선·뒤에서 재생 잇기·주소창과 탭의 작은 것들·m3u8 열쇠 받기의 글과 배선·내려받기의 홉마다 Referer·WebRTC 가드의 꼴·파일 서버의 화면 자산과 관리 허용 배선·올리기의 덮어쓰기 묻기·휴지통 보관 기간 배선·모든 파일에 적용과 폴더와 같은 이름·화면과 서버가 빼는 글자·이름을 열쇠로 쓰는 맵·파일 고르기와 로컬 망 권한의 배선) — `kotlin("test-junit")`
 app/src/debug/  lab/LabActivity·LabParams·LabScripts(실험) · lab/LabSetupActivity(시험 도구가 설정을 넣고 사이트별 데이터 화면을 연다) ·
                 lab/TetherFolderProbeActivity(:tether — 파일 서버의 SAF 쪽·관리 기능을 기기에서 돌려 logcat `WebProbe` 에, `do=screen` 이면 테더 화면) — 모두 DUMP 권한
 tools/  check_api_level.py · lab/make_certs.py · lab/labserver.py · lab/labmedia.py(시험 미디어 — 나누기·TS 짜기·담긴 MP4 읽기) ·
@@ -1296,7 +1366,7 @@ null). pixiv — `/artworks/{id}`, `/{언어}/artworks/{id}`, `/users/{id}`(+`/i
    기기가 `192.168.49.1` 로 가는 경로를 폰의 Wi-Fi 주소로 넣고 출발 `192.168.49.77` 로 SYN 을 보내 1–3 을 다 지난다(커널의 rp_filter 가 꺼져 있으면 —
    에뮬레이터는 모두 0. 답은 `tcp_fwmark_accept=1` 로 그 Wi-Fi 로 나가므로 그 Wi-Fi 의 공유기를 쥔 공격자에게 닿는다). 막으려면 SO_MARK 를 읽어야
    하는데 **일반 앱이 읽을 공개 API 가 없다**: `Os.getsockoptInt` 는 `@SystemApi(client = MODULE_LIBRARIES)` 라 SDK 에 없어 컴파일되지 않고, 반사로
-   부르면 숨은 API 목록에서 `MAX_TARGET_O` 라 targetSdk 36 에서 막힌다(AGP lint 의 `private-apis.txt` 로 확인). `Os.getsockoptTimeval`(API 29)은 timeval
+   부르면 숨은 API 목록에서 `MAX_TARGET_O` 라 지금의 targetSdk(37)에서 막힌다(AGP lint 의 `private-apis.txt` 로 확인). `Os.getsockoptTimeval`(API 29)은 timeval
    이 아닌 옵션에 엉뚱한 값을 준다고 문서에 있고, 손님의 IP 목록(`WifiP2pDevice.getIpAddress()`)은 API 35 다. 그래서 판정(netId 99 — AOSP 의
    `INetd.LOCAL_NET_ID`, 기기에서 확인하지 못했다)은 `PeerFilter` 에 읽는 함수를 주입하면 켜지게 두고 시험했으며 앱은 넣지 않는다. 켜려면 NDK(새 빌드
    의존)가 든다 — '사용자가 정할 것'.
@@ -1534,6 +1604,7 @@ on-link 접두**(`wlan`·`eth`·`p2p`·`swlan`·`ap`·`softap`·`rndis`·`usb`·
 | `FOREGROUND_SERVICE_SPECIAL_USE` | 테더 서비스의 종류(specialUse — 서브타입 property `userspace_socks5_and_http_proxy_for_wifi_direct_tethering`: 손님의 IP 패킷을 넘기지 않고 프록시가 내용만 옮긴다, VpnService 를 쓰지 않는다). dataSync 의 하루 6시간 한도와 상관없다 | 설치 때 |
 | `ACCESS_WIFI_STATE`·`CHANGE_WIFI_STATE` | Wi-Fi 가 켜졌는지·Wi-Fi Direct 그룹 만들기 | 설치 때 |
 | `NEARBY_WIFI_DEVICES`(`neverForLocation`) | `createGroup` 과 연결 변경 방송 — 위치를 얻는 데 쓰지 않는다고 밝혀 위치 권한도 위치 서비스도 필요 없다(16 에뮬레이터에서 위치를 끈 채 그룹이 서고 방송이 왔다) | **테더 화면에서 '테더링 켜기' 를 누를 때만**(알림 권한도 함께 — 거절해도 켠다. 타일은 권한이 없으면 켜지 않고 테더 화면을 연다) |
+| `ACCESS_LOCAL_NETWORK`(Android 17 부터 — 12-12) | 핫스팟 손님의 들어오는 연결 받기(없으면 시스템이 말없이 버린다) — 근처 기기와 같은 묶음. 16 에는 없는 권한이라 꼭 있어야 하는 것으로 치지 않는다(`TetherPermissions.required`). 17 기기에서 보지 못했다 — 위 '툴체인' 의 'targetSdk 37(Android 17)' | '테더링 켜기' 를 누를 때(17 부터 — 근처 기기와 함께) |
 
 **위치 권한은 걷었다**(1.0.0 — 12 의 `createGroup` 이 요구하던 `ACCESS_FINE/COARSE_LOCATION`(maxSdkVersion 32)과 '대략적인 위치' 안내, '위치 서비스
 꺼짐' 검사와 '위치 설정 열기' 단추). 이 앱에는 위치·카메라·마이크 권한이 없다 — 웹 페이지의 위치 막기(위 '쪽의 결정')에 OS 겹이 다시 있다.
@@ -2214,6 +2285,7 @@ hitomi 는 공개 저장소에 두면 DMCA 통지를 받을 수 있다(2026-03 F
 - **마스터 없이 고른 HLS 의 링크 갱신·받는 중인 DASH 의 큰 계획**(12-05 — 지금은 둔다): 앞의 것은 화질 표지가 없어 경로만 본다(받은 조각의 경로를 적어 견주면 경로에 표를 넣는 CDN 에서 늘 처음부터가 된다), 뒤의 것은 계획이 downloads.json 에 실려 1.5초마다 다시 쓰인다(곁의 파일로 옮기는 설계 변경)
 - **중계를 다시 세우는 사이의 옛 포트**(11-30 독립 검토 — 고치지 않았다. 12-05 사용자: 지금은 둔다. 12-05 설계 검토의 권고: 먼저 ㉠ 옛 듣는 소켓을 새 길이 걸릴 때까지 쥐었다 닫고 탭의 콜백이 길이 걸린 뒤(`isApplied`)에만 답하기 — 작고, 옛 포트의 엿보기·응답 꾸미기까지 닫는다. ㉡ realm 을 데우기 요청에만 알리기는 데우기 전의 요청·녹화 탭의 다시 부르기·인증 캐시가 비는 때를 깨뜨릴 수 있어 기기 실험 뒤에): 켠 채 설정을 바꾸는 순간 같은 기기의 다른 앱이 옛 중계의 포트를 잡으면 열린 탭의 요청을 받고 새 세션 계정까지 받아 낼 수 있다(위 '앱의 HTTP 와 예외 규칙' 의 '이 기기 안의 주소' — 남는 것 ①). 고칠 길은 옛 듣는 소켓을 새 길이 걸릴 때까지 쥐기 + 탭의 인증 콜백이 길이 걸린 뒤에만 답하기, 뿌리째로는 realm 을 데우기 요청에만 알리기(WebView 의 인증 캐시 동작을 기기에서 확인해야 한다)
 - **링크 로컬(169.254.x·`fe80::`)을 프록시를 켠 채 바로 열지**(12-05 — 지금은 둔다. 필요하면 프록시를 잠깐 끄면 열린다) — 이 기기 안의 주소를 닫으며 함께 닫혔다(같은 문단의 남는 것 ④). 필요하면 그 대역만 되살린다
+- **쪽의 File System Access 를 받을지**(12-12 — 지금은 받지 않는다): targetSdk 37 부터(플랫폼 36.0 은 36 부터) WebView 가 쪽의 `showDirectoryPicker`·`showSaveFilePicker` 를 파일 고르기로 보낸다. 받으면 사용자가 고른 폴더 통째나 쓸 수 있는 파일이 쪽에 넘어간다(웹 편집기·저장이 된다). 받으려면 `BrowserActivityFileModes` 와 `onActivityResult` 의 거르기(지금은 `content:` 면 모두)를 함께 본다. 지금은 폴더째 올리는 입력(`webkitdirectory`)도 함께 거절되는 것으로 본다(같은 mode — 추측), `showOpenFilePicker` 는 '열기' 라 창이 뜨되 읽기만 준다(창을 앱이 `ACTION_GET_CONTENT` 로 짓는다)
 - **다른 앱의 링크를 받을지 — 보류**(사용자). 받으면(VIEW 인텐트) 메신저·메일의 링크가 이 브라우저로 열리고 그 링크도 프록시를 탄다. 지금은 받지
   않는다(런처로만 연다). 받기로 하면 '기본 브라우저' 후보가 된다
 - Squid 의 `SSL_ports`(CONNECT 를 443·10443 에만) — `ws://`·443 아닌 https 를 쓰려면 서버를 고친다

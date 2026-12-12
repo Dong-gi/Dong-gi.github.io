@@ -24,6 +24,9 @@ object PageErrors {
 
         /** 이 기기 안의 주소(127.x·localhost) — 프록시를 켠 동안 이 브라우저는 열지 않는다(중계가 막는다). */
         LOCAL_ADDRESS,
+
+        /** 로컬 망 권한이 없다(Android 17 부터) — 사설망의 주소로 바로 가는 연결을 시스템이 말없이 막는다. */
+        LOCAL_NETWORK,
         PROXY_UNREACHABLE,
         PROXY_AUTH,
 
@@ -74,9 +77,10 @@ object PageErrors {
 
     /**
      * 까닭을 고른다. [proxyOn] 은 프록시를 켰는가, [phase] 는 오류가 났을 때의 길의 상태(오류 직후에 온 길의 소식은 부르는 쪽이 옮겨 담는다 —
-     * 중계의 소식은 같은 실패의 WebView 오류보다 조금 늦게 올 수 있다. [isPathFailure]).
+     * 중계의 소식은 같은 실패의 WebView 오류보다 조금 늦게 올 수 있다. [isPathFailure]). [localBlocked] 는 그 주소가 로컬 망으로 바로 가는데
+     * 로컬 망 권한이 없었는가(Android 17 부터 — 부르는 쪽이 권한과 길을 보고 정한다).
      */
-    fun verdict(source: Source, url: String, proxyOn: Boolean, phase: Phase): Verdict {
+    fun verdict(source: Source, url: String, proxyOn: Boolean, phase: Phase, localBlocked: Boolean = false): Verdict {
         val path = if (proxyOn) failingPhase(phase) else null
         val reason = when (source) {
             is Source.Renderer -> return Verdict(if (source.crashed) Reason.RENDERER_CRASHED else Reason.RENDERER_KILLED)
@@ -86,6 +90,8 @@ object PageErrors {
                 return Verdict(Reason.LOCAL_ADDRESS)
             } else {
                 val r = networkReason(source)
+                // 로컬 망 권한 없이 사설망으로 바로 간 연결 — 시스템이 말없이 막아 시간 초과·연결 실패로만 보인다. 길과 상관이 없다(바로 간다).
+                if (localBlocked && r in LOCAL_BLOCKABLE) return Verdict(Reason.LOCAL_NETWORK)
                 // 길이 망가졌으면 연결 쪽 오류의 까닭은 길이다(사이트 탓이 아니다).
                 if (path != null && r in PATH_SENSITIVE) path else r
             }
@@ -129,8 +135,13 @@ object PageErrors {
      * 같은 주소의 앞 오류를 새 오류로 바꿀까 — 앞 것이 더 자세하면 두고(중계의 표·인증서 뒤에 WebView 가 덧붙이는 뭉뚱그린 오류가
      * 덮지 않게), 그 밖에는 바꾼다.
      */
-    fun replaces(old: Verdict?, sameUrl: Boolean, new: Verdict): Boolean =
-        old == null || !sameUrl || new.reason !in GENERIC || old.reason in GENERIC
+    fun replaces(old: Verdict?, sameUrl: Boolean, new: Verdict): Boolean = when {
+        old == null || !sameUrl -> true
+        // 연결을 맺은 뒤의 오류(인증서·TLS·넘겨주기·사이트의 답)와 중계·프록시의 것은 로컬 망 권한에 막히지 않았다는 뜻이다 — 그 뒤에 덧붙는
+        // 뭉뚱그린 오류가 '권한' 으로 읽혀도 덮지 않는다. 오프라인·렌더러 오류는 덮는다(망을 켜고 다시 시도한 것이 권한에 막혔을 수 있다).
+        new.reason == Reason.LOCAL_NETWORK && old.reason in NOT_LOCAL_BLOCKED -> false
+        else -> new.reason !in GENERIC || old.reason in GENERIC
+    }
 
     /** 길이 망가진 상태인가 — 오류 직후에 이 상태가 오면 그것이 그 오류의 까닭이다. */
     fun isPathFailure(phase: Phase): Boolean = failingPhase(phase) != null
@@ -230,4 +241,14 @@ object PageErrors {
 
     /** 뭉뚱그린 까닭 — 더 자세한 앞 오류를 덮지 않는다. */
     private val GENERIC = setOf(Reason.UNKNOWN, Reason.SITE_ERROR)
+
+    /** 로컬 망 권한에 막힌 것이 아님을 말해 주는 앞 까닭 — 연결을 맺은 뒤의 것과 중계·프록시의 것. */
+    private val NOT_LOCAL_BLOCKED = setOf(
+        Reason.CERTIFICATE, Reason.TLS, Reason.REDIRECTS, Reason.SITE_ERROR,
+        Reason.NOT_CONFIGURED, Reason.LOCAL_ADDRESS, Reason.PROXY_UNREACHABLE, Reason.PROXY_AUTH, Reason.PROXY_REFUSED,
+        Reason.RELAY, Reason.RELAY_ERROR,
+    )
+
+    /** 연결을 맺지 못한 꼴의 까닭 — 로컬 망 권한이 없으면 그것이 까닭이다. 맺은 뒤의 것(인증서·TLS·넘겨주기·사이트의 답)은 아니다. */
+    private val LOCAL_BLOCKABLE = setOf(Reason.TIMEOUT, Reason.CONNECTION, Reason.NAME_NOT_RESOLVED, Reason.UNKNOWN)
 }

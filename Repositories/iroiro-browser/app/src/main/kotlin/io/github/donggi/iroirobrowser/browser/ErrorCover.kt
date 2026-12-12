@@ -20,9 +20,17 @@ import io.github.donggi.iroirobrowser.ui.Ui
 /**
  * 탭이 연 주 문서의 오류 하나 — 그 탭 위에 '열지 못함' 덮개([ErrorCover])가 보인다. 탭마다 두므로 뒤에서 연 탭의 오류(인증서 등)는 그 탭으로
  * 갔을 때 보인다. [phase] 는 오류가 난 때의 길의 상태(오류 직후에 온 길의 소식이면 화면이 옮겨 담는다 — [PageErrors.isPathFailure]),
- * [at] 은 그때(`elapsedRealtime` — 같은 실패가 다시 나면 새로 적는다).
+ * [at] 은 그때(`elapsedRealtime` — 같은 실패가 다시 나면 새로 적는다). [localBlocked] 는 그때 이 주소가 로컬 망으로 바로 가는데 로컬 망 권한이
+ * 없었는가(Android 17 부터 — `LocalNetworkPermission`).
  */
-class PageError(val url: String, val source: Source, var phase: NetworkPath.Phase, val proxyOn: Boolean, var at: Long) {
+class PageError(
+    val url: String,
+    val source: Source,
+    var phase: NetworkPath.Phase,
+    val proxyOn: Boolean,
+    var at: Long,
+    val localBlocked: Boolean = false,
+) {
 
     /** 오류 쪽이 커밋됐다(WebView 가 그 주소로 제 오류 쪽을 열었다) — 그다음 커밋은 새 쪽이라 덮개를 걷는다. */
     var committed = false
@@ -33,7 +41,7 @@ class PageError(val url: String, val source: Source, var phase: NetworkPath.Phas
     /** 사용자가 덮개를 닫았다 — 그 아래(WebView 의 오류 쪽·프록시 서버의 쪽·앞 쪽)를 본다. */
     var dismissed = false
 
-    val verdict: PageErrors.Verdict get() = PageErrors.verdict(source, url, proxyOn, phase)
+    val verdict: PageErrors.Verdict get() = PageErrors.verdict(source, url, proxyOn, phase, localBlocked)
 }
 
 /**
@@ -135,7 +143,14 @@ class ErrorCover(private val activity: Activity, private val actions: Actions) {
         host.text = uri.host?.takeIf { it.isNotEmpty() } ?: error.url
         detail.text = detailOf(error.source)
         detail.visibility = if (detail.text.isNullOrEmpty()) View.GONE else View.VISIBLE
-        retry.text = activity.getString(if (error.retrying) R.string.cover_retrying else R.string.cover_retry)
+        retry.text = activity.getString(
+            when {
+                error.retrying -> R.string.cover_retrying
+                // 권한이 없어 막힌 것 — 단추가 권한을 청한다(화면의 retry 가 가른다).
+                verdict.reason == Reason.LOCAL_NETWORK -> R.string.cover_local_network_allow
+                else -> R.string.cover_retry
+            },
+        )
         retry.isEnabled = !error.retrying
         // 렌더러가 멈춘 것은 길과 상관이 없다.
         status.visibility = if (renderer) View.GONE else View.VISIBLE
@@ -159,6 +174,7 @@ class ErrorCover(private val activity: Activity, private val actions: Actions) {
     private fun bodyOf(verdict: PageErrors.Verdict, hostName: String): String = when (verdict.reason) {
         Reason.NOT_CONFIGURED -> activity.getString(R.string.cover_not_configured)
         Reason.LOCAL_ADDRESS -> activity.getString(R.string.relay_page_loopback)
+        Reason.LOCAL_NETWORK -> activity.getString(R.string.cover_local_network)
         Reason.PROXY_UNREACHABLE -> activity.getString(R.string.cover_proxy_unreachable)
         Reason.PROXY_AUTH -> activity.getString(R.string.cover_proxy_auth)
         Reason.PROXY_REFUSED -> verdict.port?.let { activity.getString(R.string.cover_proxy_refused_port, it) }
