@@ -137,6 +137,22 @@
             android:stopWithTask="true" />
 
         <!--
+          네트워크 속도 표시 — 상태 표시줄 아이콘과 알림으로 폰 전체의 속도(설정 › 화면, 기본 켬). 늘 떠 있으므로 따로 된 작은 프로세스(:netspeed)다 —
+          주 프로세스면 브라우저의 WebView·탭이 포그라운드 서비스의 우선순위로 메모리에 붙들린다. 내보내지 않는다. 최근 앱에서 밀어 없애도 멈추지 않는다.
+          specialUse 의 서브타입은 심사에 내는 자유 글이다.
+        -->
+        <service
+            android:name=".netspeed.NetSpeedService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":netspeed"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="network_speed_indicator_in_status_bar" />
+        </service>
+
+        <!--
           테더링(CLAUDE.md '테더링') — 구성 요소 다섯 모두 따로 된 프로세스 :tether 다. 테더의 상태가 그 프로세스의 정적 필드라(TetherState) 화면·
           타일·트램폴린도 서비스와 같은 프로세스여야 하고, 그 프로세스에는 브라우저의 WebView·중계·프록시 계정이 올라오지 않는다(WebApp.onCreate·
           WebApp.of). 앱의 시험 TetherIsolationTest 가 이 다섯의 프로세스와 내보냄을 본다.

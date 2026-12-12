@@ -12,7 +12,8 @@ import kotlin.test.assertTrue
  * 테더의 프로세스 경계를 **매니페스트와 소스로** 박는다 — 기기 없이 볼 수 있는 것만.
  *
  * - 테더 구성 요소 다섯(화면·트램폴린·서비스·타일·타일을 길게 누를 때의 작은 화면)은 모두 `:tether` 프로세스 — 상태([TetherState])가 그
- *   프로세스의 정적 필드라 하나라도 다른 프로세스면 늘 처음 값을 본다. 다른 구성 요소에는 프로세스를 따로 두지 않는다(브라우저는 주 프로세스 하나).
+ *   프로세스의 정적 필드라 하나라도 다른 프로세스면 늘 처음 값을 본다. 다른 구성 요소는 주 프로세스다(브라우저는 주 프로세스 하나) — 네트워크
+ *   속도 표시만 제 프로세스 `:netspeed`.
  * - 내보냄: 타일(시스템만 묶는 권한과 함께)과, 타일을 길게 누를 때 시스템 UI 가 띄우는 작은 화면(`QS_TILE_PREFERENCES` — 테더 화면을 열기만
  *   한다, 받은 인텐트를 읽지 않는다). 테더 화면과 트램폴린은 내보내지 않는다 — 다른 앱이 핫스팟을 켜지 못하게.
  * - 앱 바로가기는 없다(사용자 결정 — 타일 길게 누르기로 갈음).
@@ -52,7 +53,12 @@ class TetherIsolationTest {
             tether.map { it.attr("name") }.toSet(),
         )
         for (c in tether) assertEquals(":tether", c.attr("process"), c.attr("name"))
-        for (c in components() - tether.toSet()) assertEquals("", c.attr("process"), "${c.attr("name")} 는 주 프로세스여야 한다")
+        // 네트워크 속도 표시는 제 프로세스(:netspeed — NetSpeedWiringTest), 나머지는 주 프로세스.
+        val others = components() - tether.toSet()
+        for (c in others) {
+            val want = if (c.attr("name") == ".netspeed.NetSpeedService") ":netspeed" else ""
+            assertEquals(want, c.attr("process"), "${c.attr("name")} 의 프로세스")
+        }
         // 브로드캐스트 수신기·제공자는 없다(테더 프로세스가 뜰 때 브라우저의 것이 덩달아 돌지 않게).
         assertTrue(components().none { it.tagName == "receiver" || it.tagName == "provider" })
     }

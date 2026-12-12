@@ -88,6 +88,7 @@ import io.github.donggi.iroirobrowser.download.DownloadsActivity
 import io.github.donggi.iroirobrowser.download.GalleryPrompt
 import io.github.donggi.iroirobrowser.download.GalleryRules
 import io.github.donggi.iroirobrowser.library.LibraryActivity
+import io.github.donggi.iroirobrowser.netspeed.NetSpeedService
 import io.github.donggi.iroirobrowser.proxy.LocalNetworkPermission
 import io.github.donggi.iroirobrowser.proxy.NetworkPath
 import io.github.donggi.iroirobrowser.proxy.NetworkPath.Phase
@@ -523,6 +524,24 @@ class BrowserActivity : Activity(), PageHost {
         // 뒤에 있던 동안 쪽의 다시 알림이 늦었을 수 있다 — 지금 탭의 틀들에 재생 중인 것을 다시 묻는다.
         current?.bridge?.askPlaying()
         updateScreenOn()
+        syncNetSpeed()
+    }
+
+    /**
+     * 네트워크 속도 표시(설정 › 화면, 기본 켬) — 켜져 있으면 서비스를 세운다(이미 떠 있으면 그대로). 알림 권한이 없으면 처음 한 번만 묻는다 — 답이
+     * 오면 [onRequestPermissionsResult] 가 다시 부른다. 거절했으면 설정의 스위치를 다시 켤 때 묻는다.
+     */
+    private fun syncNetSpeed() {
+        val settings = app.settings
+        val allowed = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        // 처음 띄울 때 프록시를 정하라고 설정 화면을 여는 중이면 묻지 않는다 — 정하고 돌아오면 묻는다(권한 창이 설정 화면 위에 뜨지 않게).
+        val settingUp = app.network.settings.enabled && !app.network.settings.isComplete
+        if (settings.netSpeed && !allowed && !settings.netSpeedAsked && !settingUp) {
+            settings.netSpeedAsked = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+            return
+        }
+        NetSpeedService.sync(this, settings.netSpeed)
     }
 
     override fun onPause() {
@@ -2998,7 +3017,11 @@ class BrowserActivity : Activity(), PageHost {
 
     @Deprecated("플랫폼 Activity 의 결과 받기 — AndroidX 없이")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        // 알림 권한의 답은 쓰지 않는다(받기·녹화는 답을 기다리지 않고 간다).
+        // 알림 권한의 답은 네트워크 속도 표시만 쓴다(받기·녹화는 답을 기다리지 않고 간다) — 허용됐으면 세운다.
+        if (requestCode == REQ_NOTIFICATIONS) {
+            NetSpeedService.sync(this, app.settings.netSpeed)
+            return
+        }
         if (requestCode != REQ_LOCAL_NETWORK) return
         val tab = localNetworkTab
         val fromCover = localNetworkFromCover

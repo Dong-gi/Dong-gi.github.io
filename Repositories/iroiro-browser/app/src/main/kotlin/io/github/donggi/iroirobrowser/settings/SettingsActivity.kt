@@ -1,8 +1,11 @@
 package io.github.donggi.iroirobrowser.settings
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -31,6 +34,7 @@ import io.github.donggi.iroirobrowser.core.Bypass
 import io.github.donggi.iroirobrowser.core.LiveTabs
 import io.github.donggi.iroirobrowser.core.ProxySettings
 import io.github.donggi.iroirobrowser.core.Retention
+import io.github.donggi.iroirobrowser.netspeed.NetSpeedService
 import io.github.donggi.iroirobrowser.setup.SetupBundle
 import io.github.donggi.iroirobrowser.setup.SetupFiles
 import io.github.donggi.iroirobrowser.sites.SiteDataActivity
@@ -143,6 +147,29 @@ class SettingsActivity : Activity() {
             setOnCheckedChangeListener { _, on -> app.settings.forceZoom = on }
         }))
         note(column, R.string.settings_force_zoom_note)
+        // 네트워크 속도 표시 — 곧바로 저장하고 서비스를 세우거나 멈춘다. 켤 때 알림 권한이 없으면 묻고(답이 오면 세운다), 앱의 알림이나 이 채널이
+        // 꺼져 있으면 그 설정 화면으로 보낸다(돌아오면 브라우저 화면이 세운다).
+        column.addView(padded(Switch(this).apply {
+            text = getString(R.string.settings_netspeed)
+            isChecked = app.settings.netSpeed
+            setOnCheckedChangeListener { _, on ->
+                app.settings.netSpeed = on
+                val allowed = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                when {
+                    !on -> NetSpeedService.stop(this@SettingsActivity)
+                    !allowed -> requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+                    !NetSpeedService.canShow(this@SettingsActivity) -> openNotificationSettings(
+                        if (getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+                            NetSpeedService.channelSettings(this@SettingsActivity)
+                        } else {
+                            appNotificationSettings()
+                        },
+                    )
+                    else -> NetSpeedService.sync(this@SettingsActivity, true)
+                }
+            }
+        }))
+        note(column, R.string.settings_netspeed_note)
         // 살아 있는 탭의 수 — 고르는 즉시 저장한다. 줄이면 브라우저 화면으로 돌아갈 때(onResume) 넘는 탭을 접는다.
         choiceButton(
             column, R.string.settings_live_tabs_title, LiveTabs.CHOICES,
@@ -378,6 +405,31 @@ class SettingsActivity : Activity() {
         else -> getString(R.string.settings_cache_every, days)
     }
 
+    @Deprecated("플랫폼 Activity 의 결과 받기 — AndroidX 없이")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        // 네트워크 속도 표시를 켜며 물은 알림 권한 — 허용됐으면 세운다. 거절이면 스위치는 켠 채 둔다(권한을 주면 선다). 시스템이 더는 묻지 않는
+        // 상태(두 번 거절)면 창 없이 곧바로 거절이 오므로 앱의 알림 설정으로 보낸다 — 아무 일도 없는 스위치가 되지 않게.
+        if (requestCode != REQ_NOTIFICATIONS) return
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            NetSpeedService.sync(this, app.settings.netSpeed)
+        } else if (!shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+            openNotificationSettings(appNotificationSettings())
+        }
+    }
+
+    private fun appNotificationSettings(): Intent =
+        Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+
+    /** 알림이 꺼져 있어 속도 표시가 보이지 않는다고 알리고 그 설정 화면을 연다. */
+    private fun openNotificationSettings(intent: Intent) {
+        Toast.makeText(this, R.string.settings_netspeed_blocked, Toast.LENGTH_LONG).show()
+        try {
+            startActivity(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+        }
+    }
+
     private fun section(column: LinearLayout, title: Int) {
         column.addView(TextView(this).apply {
             text = getString(title)
@@ -465,5 +517,10 @@ class SettingsActivity : Activity() {
         }
         box.addView(view, Ui.matchWidth())
         return box
+    }
+
+    private companion object {
+        /** 네트워크 속도 표시를 켜며 묻는 알림 권한. */
+        const val REQ_NOTIFICATIONS = 1
     }
 }

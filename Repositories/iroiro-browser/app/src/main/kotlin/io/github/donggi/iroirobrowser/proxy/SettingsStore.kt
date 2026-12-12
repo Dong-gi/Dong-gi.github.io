@@ -86,6 +86,22 @@ class SettingsStore(context: Context) {
         }
 
     /**
+     * 네트워크 속도 표시 — 상태 표시줄과 알림에 폰 전체의 속도(`NetSpeedService`). 기본 켬(사용자 결정 2026-12-12). 켜고 끄는 것은 화면이 서비스를
+     * 세우고 멈춰서 한다 — 서비스(따로 된 프로세스)는 이 값을 읽지 않는다.
+     */
+    var netSpeed: Boolean
+        get() = prefs.getBoolean(K_NET_SPEED, true)
+        @SuppressLint("ApplySharedPref") // 일부러 commit — 전체 화면과 같다
+        set(value) {
+            prefs.edit().putBoolean(K_NET_SPEED, value).commit()
+        }
+
+    /** 네트워크 속도 표시를 위해 알림 권한을 한 번 물었는가 — 브라우저 화면이 열 때마다 묻지 않게(거절하면 설정의 스위치를 다시 켤 때 묻는다). */
+    var netSpeedAsked: Boolean
+        get() = prefs.getBoolean(K_NET_SPEED_ASKED, false)
+        set(value) = prefs.edit().putBoolean(K_NET_SPEED_ASKED, value).apply()
+
+    /**
      * 살아 있는 탭의 수 — 넘으면 가장 오래 안 본 탭을 접는다(WebView 를 없애고 뒤로·앞으로 기록만 메모리에 — 고르면 되살린다). 기본 5.
      * 저장값은 [LiveTabs.clamp] 로 범위 안에 맞춘다.
      */
@@ -132,5 +148,7 @@ class SettingsStore(context: Context) {
         const val K_EXIT_URL = "exit_url"
         const val K_FULLSCREEN = "fullscreen"
         const val K_FORCE_ZOOM = "force_zoom"
+        const val K_NET_SPEED = "net_speed"
+        const val K_NET_SPEED_ASKED = "net_speed_asked"
     }
 }

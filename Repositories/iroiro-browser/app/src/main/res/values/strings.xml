@@ -433,6 +433,16 @@
     <!-- 항상 확대 허용(사용자 요청 2026-10-09): 사이트가 뷰포트로 막아 둔 두 손가락 확대를 푼다. 기본 켬. -->
     <string name="settings_force_zoom">항상 확대 허용</string>
     <string name="settings_force_zoom_note">사이트가 막아 두어도 두 손가락으로 확대할 수 있게 합니다(지도처럼 몸짓을 직접 받는 페이지는 그 페이지를 따릅니다).</string>
+    <string name="settings_netspeed">네트워크 속도 표시</string>
+    <string name="settings_netspeed_note">상태 표시줄과 알림에 폰 전체의 내려받기·올리기 속도를 보입니다(알림 권한이 필요합니다).</string>
+    <string name="settings_netspeed_blocked">알림이 꺼져 있어 속도가 보이지 않습니다. 알림을 켜 주세요.</string>
+    <string name="netspeed_channel">네트워크 속도</string>
+    <string name="netspeed_title">↓ %1$s   ↑ %2$s</string>
+    <string name="netspeed_part">%1$s ↓ %2$s ↑ %3$s</string>
+    <string name="netspeed_cellular">데이터</string>
+    <string name="netspeed_wifi">Wi-Fi</string>
+    <string name="netspeed_other">그 밖</string>
+    <string name="netspeed_no_network">연결 없음</string>
     <string name="settings_data">인터넷 사용 기록</string>
     <string name="settings_clear_history">방문 기록 지우기</string>
     <string name="settings_popups">팝업</string>

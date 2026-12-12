@@ -45,8 +45,8 @@ class WebApp : Application() {
     val hidden: HiddenElements by lazy { HiddenElements(this) }
 
     /**
-     * 브라우저의 프로세스(주 프로세스 — 이름이 패키지 이름)인가. 테더(`:tether` — 서비스·화면·타일·트램폴린, CLAUDE.md '테더링')는 같은 앱의
-     * 따로 된 프로세스라 이 Application 도 그 프로세스에서 한 번 더 뜬다.
+     * 브라우저의 프로세스(주 프로세스 — 이름이 패키지 이름)인가. 테더(`:tether` — 서비스·화면·타일·트램폴린, CLAUDE.md '테더링')와 네트워크 속도
+     * 표시(`:netspeed`)는 같은 앱의 따로 된 프로세스라 이 Application 도 그 프로세스에서 한 번 더 뜬다.
      */
     val isMainProcess: Boolean by lazy { Application.getProcessName() == packageName }
 
@@ -54,7 +54,7 @@ class WebApp : Application() {
     // 것이다. 브라우저 화면이 뜰 때 저장할지 묻는다(CaptureRecovery — 여기서 지우면 담은 것이 말없이 사라진다).
     override fun onCreate() {
         super.onCreate()
-        // **브라우저는 주 프로세스에서만 세운다.** 테더 프로세스에는 WebView·중계·프록시 계정·내려받기가 올라오지 않는다 — 결함·메모리
+        // **브라우저는 주 프로세스에서만 세운다.** 테더·속도 표시 프로세스에는 WebView·중계·프록시 계정·내려받기가 올라오지 않는다 — 결함·메모리
         // 고갈이 서로 옮지 않게. 그리고 아래의 고아 정리는 '이 프로세스가 뜨기 전에 생긴' 감춘 항목을 지우므로,
         // 테더 프로세스가 브라우저보다 늦게 뜨며 돌리면 **브라우저가 받는 중인 파일**(아직 목록에 적지 않은 blob·합치기)을 지운다.
         // WebView 는 아예 끈다(`disableWebView` — 그 프로세스에서 WebView 를 쓰면 던진다). 그 밖의 것은 [of] 가 막는다.
@@ -68,12 +68,12 @@ class WebApp : Application() {
 
     companion object {
         /**
-         * 브라우저의 것(설정·길·내려받기·라이브러리·광고 차단 — 위의 lazy 들)으로 가는 하나뿐인 길. **테더 프로세스에서 부르면 던진다** —
+         * 브라우저의 것(설정·길·내려받기·라이브러리·광고 차단 — 위의 lazy 들)으로 가는 하나뿐인 길. **테더·속도 표시 프로세스에서 부르면 던진다** —
          * 그 프로세스의 코드가 브라우저를 세우면(프록시 계정을 열고 중계를 띄우면) 결함이다. 테더의 코드는 이것을 부르지 않는다(앱의 시험
          * TetherIsolationTest 가 소스를 본다).
          */
         fun of(context: Context): WebApp = (context.applicationContext as WebApp).also {
-            check(it.isMainProcess) { "브라우저의 것을 테더 프로세스에서 세우려 했다" }
+            check(it.isMainProcess) { "브라우저의 것을 주 프로세스가 아닌 곳(테더·속도 표시)에서 세우려 했다" }
         }
     }
 }
