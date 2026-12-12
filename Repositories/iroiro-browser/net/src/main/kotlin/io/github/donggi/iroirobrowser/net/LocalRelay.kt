@@ -113,10 +113,10 @@ class LocalRelay(
     }
 
     enum class UpstreamEvent {
-        /** 원격이 터널을 열었거나 요청에 답했다(407 이 아닌 답). */
+        /** 원격이 터널을 열었거나 요청에 답했다(계정 거절이 아닌 답 — 평문 길의 도전 없는 407 은 사이트의 답이라 여기에 든다). */
         REACHED,
 
-        /** 원격이 계정을 거절했다(407). */
+        /** 원격이 계정을 거절했다(CONNECT 의 407, 평문 길에서는 도전 `Proxy-Authenticate` 가 붙은 407). */
         AUTH_REJECTED,
 
         /** 원격에 닿지 못했다(연결·TLS·이름 확인 실패). */
@@ -439,8 +439,12 @@ class LocalRelay(
             }
             log("relay ${head.startLine.substringBefore(' ')} $target → upstream ${reply.status}")
             if (reply.status == 407) {
-                listener.onUpstream(UpstreamEvent.AUTH_REJECTED)
-                respond(out, 502, "upstream-auth")
+                // 프록시가 계정을 거절한 407 에는 도전(`Proxy-Authenticate`)이 있다. 없으면 **사이트가 낸 407** 이다 — Squid 는 원본의 407 을
+                // 상태 번호 그대로 넘기되 그 머리는 뗀다(소스로 확인 — client_side_reply.cc). 그것을 계정 거절로 읽으면 http 사이트 하나가
+                // 막대와 덮개에 '계정 거절' 을 띄운다. 어느 쪽이든 407 을 손님에게 그대로 넘기지는 않는다.
+                val challenged = reply.header("Proxy-Authenticate") != null
+                listener.onUpstream(if (challenged) UpstreamEvent.AUTH_REJECTED else UpstreamEvent.REACHED)
+                respond(out, 502, if (challenged) "upstream-auth" else "upstream-status-407")
                 pump.cancel(true)
                 return
             }

@@ -63,6 +63,8 @@ object NetErrors {
         marker == null -> "HTTP $code"
         marker == "upstream-timeout" -> TIMED_OUT
         marker == "upstream-auth" -> PROXY_AUTH_REJECTED
+        // 평문 길에서 사이트가 낸 407(프록시의 도전이 없다 — 중계가 502 로 바꿔 준 것) — 프록시 탓이 아니라 그 사이트의 답이다.
+        marker == "upstream-status-407" -> "HTTP 407"
         marker == "loopback-blocked" -> "이 기기 안의 주소는 받지 않습니다"
         marker in LocalRelay.OWN_FAILURES -> "앱 안의 중계가 이 요청을 처리하지 못했습니다"
         else -> RELAY_BLOCKED

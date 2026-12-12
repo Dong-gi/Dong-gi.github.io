@@ -64,6 +64,8 @@ class NetErrorsTest {
             assertEquals(NetErrors.RELAY_BLOCKED, NetErrors.describeStatus(502, path), path)
         }
         assertEquals("응답이 없습니다(시간 초과)", NetErrors.describeStatus(502, "upstream-timeout"))
+        // 사이트가 낸 407 은 프록시 탓으로 읽지 않는다.
+        assertEquals("HTTP 407", NetErrors.describeStatus(502, "upstream-status-407"))
         assertEquals("프록시가 계정을 받지 않았습니다", NetErrors.describeStatus(502, "upstream-auth"))
         assertEquals("이 기기 안의 주소는 받지 않습니다", NetErrors.describeStatus(403, "loopback-blocked"))
         for (own in listOf("relay-error", "busy", "bad-request", "unsupported-target", "head-too-large", "upstream-head-too-large")) {

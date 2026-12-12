@@ -196,21 +196,41 @@ class LocalRelayTest {
     }
 
     @Test
+    fun 사이트가_낸_407_은_계정_거절로_읽지_않는다() {
+        // Squid 는 원본 서버의 407 을 상태 번호 그대로 넘기되 `Proxy-Authenticate` 는 뗀다 — 도전이 없는 407 은 프록시의 거절이 아니다.
+        val up = keep(FakeUpstream(rawReply = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"))
+        val events = Events()
+        val relay = relayTo(up.port, listener = events)
+        val get = connect(relay)
+        get.send("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n" + auth(relay) + "\r\n")
+        val reply = get.head()
+        assertEquals(502, reply.status)
+        assertEquals("upstream-status-407", reply.header(LocalRelay.MARKER))
+        assertEquals(null, reply.header("Proxy-Authenticate"))
+        assertFalse(LocalRelay.UpstreamEvent.AUTH_REJECTED in events.upstream, "사이트의 407 이 계정 거절로 알려졌다")
+        assertTrue(LocalRelay.UpstreamEvent.REACHED in events.upstream)
+    }
+
+    @Test
     fun 원격이_계정을_거절하면_502_이고_407_을_넘기지_않는다() {
         val up = keep(FakeUpstream(user = "other", password = "other"))
-        val relay = relayTo(up.port)
+        val events = Events()
+        val relay = relayTo(up.port, listener = events)
         val tunnel = connect(relay)
         tunnel.send("CONNECT example.test:443 HTTP/1.1\r\n" + auth(relay) + "\r\n")
         val reply = tunnel.head()
         assertEquals(502, reply.status)
         assertEquals("upstream-auth", reply.header(LocalRelay.MARKER))
         assertEquals(null, reply.header("Proxy-Authenticate"))
+        assertEquals(listOf(LocalRelay.UpstreamEvent.AUTH_REJECTED), events.upstream.toList())
 
         val get = connect(relay)
         get.send("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n" + auth(relay) + "\r\n")
         val forwarded = get.head()
         assertEquals(502, forwarded.status)
         assertEquals("upstream-auth", forwarded.header(LocalRelay.MARKER))
+        // 평문 길에서도 — 도전이 붙은 407 은 계정 거절이다(이것을 '닿음' 으로 알리면 막대가 계정 문제를 놓친다).
+        assertEquals(listOf(LocalRelay.UpstreamEvent.AUTH_REJECTED, LocalRelay.UpstreamEvent.AUTH_REJECTED), events.upstream.toList())
     }
 
     @Test
