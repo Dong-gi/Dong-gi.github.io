@@ -1,7 +1,7 @@
-# 동적 버전(+, latest.release, 범위)을 쓰지 않는다. 툴체인은 iroiro-viewer 가 이 기계에서 실측으로 정한 조합과 같다.
+# 동적 버전(+, latest.release, 범위)을 쓰지 않는다. AGP 는 iroiro-viewer 가 이 기계에서 실측으로 정한 판과 같고, Gradle·Kotlin 은 2026-12-12 에 올렸다(CLAUDE.md '툴체인').
 [versions]
 agp = "9.4.1"
-kotlin = "2.3.20"
+kotlin = "2.4.21"
 # 사용자 승인(2026-10-04). 프록시(ProxyController)·문서 시작 스크립트·WebMessage 가 여기 있다. 순수 자바 AndroidX, 네이티브 없음.
 webkit = "1.17.1"
 # 사용자 승인(2026-10-05 — '따로 된 소리를 영상과 한 파일로 합치기 => media3 이용'). 그릇 읽기(추출기)만 — 플레이어는 들이지 않는다.

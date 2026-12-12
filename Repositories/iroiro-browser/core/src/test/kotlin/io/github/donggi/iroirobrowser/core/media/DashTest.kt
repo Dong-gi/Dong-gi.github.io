@@ -75,7 +75,7 @@ class DashTest {
         val m = DashManifest.parse(text, "https://cdn.test/d/x.mpd")
         val list = m.videos.first { it.id == "list" }
         assertEquals(0L, list.init!!.offset)
-        assertEquals(800L, list.init!!.length)
+        assertEquals(800L, list.init.length)
         assertEquals(listOf(800L to 1000L, 1800L to 1200L), list.segments.map { it.offset to it.length })
         assertTrue(list.segments.all { it.url == "https://other.test/all.mp4" })
         val whole = m.videos.first { it.id == "whole" }

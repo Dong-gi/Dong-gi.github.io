@@ -197,7 +197,9 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
         fun prime() {
             if (primed) return
             primed = true
-            while (queue.size < PRIME_SAMPLES && !encrypted && !noTrack && readSome()) Unit
+            while (queue.size < PRIME_SAMPLES && !encrypted && !noTrack && readSome()) {
+                // 읽는 일이 조건 안에 있다.
+            }
             firstTimeUs = queue.minOfOrNull { it.timeUs } ?: Long.MAX_VALUE
         }
 

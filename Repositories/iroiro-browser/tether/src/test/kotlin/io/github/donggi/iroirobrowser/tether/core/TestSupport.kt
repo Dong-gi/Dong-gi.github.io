@@ -495,7 +495,7 @@ internal class DirectoryTree(private val root: File, var available: Boolean = tr
             File(temp.ref).delete()
             return null
         }
-        val target = File(parent!!.ref, path.last())
+        val target = File(parent.ref, path.last())
         return try {
             // 바꿔 끼우지 않는 옮기기 — 그새 생긴 같은 이름을 덮지 않는다(File.renameTo 는 리눅스에서 덮는다).
             Files.move(File(temp.ref).toPath(), target.toPath())

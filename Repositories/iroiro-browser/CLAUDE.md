@@ -15,7 +15,7 @@
 - 이름 **Web**, 아이콘은 지구본(사용자 지정 — `drawable/ic_launcher_foreground.xml`, 크기는 viewer 아이콘과 같은 기준). 판은 **1.0.0**(versionCode 10). **Android 16(API 36) 부터**
   깔린다(2026-11-21 — 사용자의 메인 폰이 16 이 됐다. 옛 12 폰(SM-A908N)은 마지막 0.9.0 릴리스를 그대로 쓴다 — 아래 'Android 16 으로 올리며').
 - 기능 — 브라우저(아래 '브라우저 — 무엇을 왜 그렇게 하나': 길·광고 차단·요소 숨기기·내려받기·찾은 미디어·재생 중인 것 받기·유튜브 광고 가리기와
-  건너뛰기·뒤에서 재생 잇기 …), pixiv·hitomi 갤러리 받기('갤러리 받기' — 데스크톱 다운로더에서 옮겼다, 다운로더에는 YouTube 만 남았다), 테더링('테더링' —
+  건너뛰기·뒤에서 재생 잇기 …), pixiv·hitomi 갤러리 받기('갤러리 받기' — 옛 데스크톱 다운로더에서 옮겼다 — 그 다운로더는 2026-11 에 저장소에서 걷었다), 테더링('테더링' —
   따로 된 앱이던 usb-tether 를 합쳤다), 설정 파일 zip('설정 파일 zip' — 프록시 서버 구성과 PC 연결 파일. 옛 PC 용 크롬 확장과 usb-tether 저장소를 대신한다).
 
 ## 걷은 것
@@ -33,7 +33,7 @@
 ## Android 16 으로 올리며 (1.0.0 — 2026-11-21)
 
 사용자의 메인 폰이 Android 16 이 되어 **minSdk 31 → 36**, 판 **0.9.0(9) → 1.0.0(10)**. targetSdk 36·compileSdk 37 은 그대로다. 옛 12 폰은 마지막
-0.9.0 릴리스(`Downloads/Web-0.9.0-release.apk` — 지우지 않는다)를 그대로 쓴다. 이 판은 12~15 에 깔리지 않는다.
+0.9.0 릴리스(사용자가 그 폰에 옮겨 두었다 — PC 에는 없다)를 그대로 쓴다. 이 판은 12~15 에 깔리지 않는다.
 
 | 버전 때문에 갈랐던 것 | 1.0.0 |
 |---|---|
@@ -137,9 +137,9 @@ dpi·RAM 4 GB, 노치 없음)을 손으로 지었다. 그 이미지의 WebView �
 | 사이트 자료 | 갤러리 받기의 시험 자료는 **합성만** — 실제 작품·작가·제목·갤러리 번호를 저장소에 넣지 않는다(공개 저장소). 사이트의 실제 답은 스크래치패드에서 읽기만 하고, hitomi 는 그림을 받지 않는다(`Range: bytes=0-0` 까지 — 에뮬레이터에서도 계획·확인 창까지만, 그 쪽을 열지 않는다) |
 | 보고 | 한국어 |
 
-## 툴체인과 확인 명령 — iroiro-viewer 와 같다
+## 툴체인과 확인 명령 — AGP 는 iroiro-viewer 와 같고 Gradle·Kotlin 은 앞선다
 
-Gradle 9.6.0(viewer 의 래퍼를 복사), AGP 9.4.1, **내장 Kotlin** 2.3.20(`android.builtInKotlin=true` — 외부 `org.jetbrains.kotlin.android` 를
+Gradle **9.8.2**(2026-12-12 에 올렸다 — 배포본의 SHA-256 을 래퍼 설정에 고정한다, 래퍼 jar 는 Gradle 이 낸 체크섬과 같다. viewer 는 아직 Gradle 9.6.0·Kotlin 2.3.20 — Kotlin 2.4 부터 JVM 모듈의 이름이 `iroiro-browser_core` 꼴로 바뀌지만 그 이름에 기대는 곳은 없다), AGP 9.4.1, **내장 Kotlin** **2.4.21**(같은 날 2.3.20 에서 — `android.builtInKotlin=true` — 외부 `org.jetbrains.kotlin.android` 를
 적용하면 AGP 9.4 의 새 DSL 과 충돌해 설정이 죽는다), JBR 21, compileSdk 37, **targetSdk 36 을 반드시 적는다**(없으면 AGP 9 가 조용히 37 로
 채운다), **minSdk 36**(1.0.0 부터 — 앞은 31), Java 17(순수 JVM 모듈은 `jvmToolchain` 을 쓰지 않는다 — JDK 17 을 따로 내려받게 된다. 바이트코드만 17). **configuration
 cache 를 껐다** — 디버그 빌드가 시험 CA 파일이 있는지로 네트워크 보안 설정을 고른다(`app/build.gradle.kts` 의 manifestPlaceholders). 캐시가
@@ -163,10 +163,24 @@ export JAVA_HOME="$HOME/.gradle/jdks/jetbrains_s_r_o_-21-amd64-windows.2"
 모듈만 보고 `checkDependencies` 를 켜도 JVM 모듈은 보지 않았다(되돌려 확인했다). 이 도구는 컴파일된 클래스의 상수 풀에서 `java/…`·`javax/…`
 참조를 모아 SDK 의 `api-versions.xml`(lint 가 쓰는 표)과 견준다 — minSdk 31 때 같은 결함 둘(`URLEncoder`·`readNBytes`)을 되돌려 넣으면 둘 다 잡았다(36 에서는 둘 다 있는 API 다).
 
-lint 경고 셋(targetSdk 37·Gradle 9.8·Kotlin 2.4 가 나왔다 — `--offline` 이면 Gradle·Kotlin 의 둘은 뜨지 않을 수 있다)은 viewer 와 같은 선택이라 그대로 둔다(올리려면 내려받기 승인이 필요하다). `MissingOnRenderProcessGone`(androidx.webkit 1.17 의 lint)은
+lint 가 알리는 새 판(2026-12-12 — Gradle 9.9.4·Kotlin 2.5.0·AGP 9.5.3·androidx.webkit 1.18.0, 그리고 targetSdk 37 — `--offline` 이면 뜨지 않을 수 있다)은 그대로 둔다(올리려면 내려받기 승인이 필요하다 — 12-12 의 승인은 Gradle 9.8·Kotlin 2.4·targetSdk 37 까지였다). **targetSdk 37 은 아직 올리지 않았다** — 아래 'targetSdk 37(Android 17)로 올리려면'. `MissingOnRenderProcessGone`(androidx.webkit 1.17 의 lint)은
 **오탐**이라 막았다 — Kotlin 의 상위 생성자 호출 `WebViewClient()` 을 맨 WebViewClient 를 만드는 것으로 읽는다(세 클래스 모두
 `onRenderProcessGone` 을 구현하고 true 를 돌려준다). 뒤로는 플랫폼의 `OnBackInvokedCallback` 하나다(1.0.0 — 12 의 `onBackPressed` 갈래와 그
 `GestureBackNavigation` 막기를 걷었다. AndroidX 의 디스패처는 새 의존이다). AAPT2 데몬이 한 번 'Universal C Runtime' 을 탓하며 못 뜬 적이 있다 — 다시 돌리면 된다.
+
+### targetSdk 37(Android 17)로 올리려면 (2026-12-12 조사 — 문서로 본 것, 기기에서 본 것은 없다)
+
+Gradle 9.8.2·Kotlin 2.4.21 에서 `targetSdk = 37` 은 빌드·시험·lint 를 통과한다. 올리지 않은 까닭은 **Android 17 기기에서 달라지는 동작을 확인할
+에뮬레이터 이미지가 없어서**다(SDK 에 API 36 이미지뿐 — 받으려면 승인). 사용자의 폰이 16 인 동안은 targetSdk 가 37 이어도 달라지는 것이 없다.
+
+| 17 에서 달라지는 것(targetSdk 37) | 이 앱 | 할 일 |
+|---|---|---|
+| **로컬 망 보호** — `ACCESS_LOCAL_NETWORK`(런타임 권한, 묶음은 '근처 기기'. API 37 에 새로 생겼다 — 36 에는 상수가 없다). 사설망·링크 로컬·멀티캐스트로 나가는 TCP·UDP 와 **들어오는 연결 받기**, `.local` 이름 풀이에 든다. WebView 의 사설망 요청도 앱의 권한을 따른다. 없으면 TCP 는 조용히 시간 초과, UDP 는 EPERM | **테더링**(핫스팟 손님의 들어오는 연결 — 권한이 없으면 폰은 멀쩡해 보이는데 PC 만 붙지 못한다)과 **예외 규칙으로 바로 여는 사설망 주소**(WebView·내려받기). 127.0.0.1 의 중계는 대상이 아니라고 본다(문서의 범위에 루프백이 없다 — 명문은 아니고 정의와 AOSP 소스로 한 추론) | 매니페스트에 권한(targetSdk 를 올리는 커밋에 함께 — 36 이하에서는 선언하지 말라고 문서가 적는다). 요청·검사는 모두 `SDK_INT >= 37` 로 가른다. 테더링 켜기에서 근처 기기 권한과 함께(같은 묶음이라 이미 허용했으면 묻지 않는다), 브라우저는 사설망 주소를 주 틀로 처음 열 때. 거절이면 시간 초과를 기다리지 않고 덮개에 까닭 |
+| **뒤에서 소리 내기** — 뒤에서 재생하려면 '사용 중' 능력이 있는 포그라운드 서비스가 서 있어야 한다. 아니면 **말없이 무음**(모든 앱에도 약한 판이 걸린다) | 뒤에서 재생 잇기 — 서비스는 뒤로 가는 순간에 선다. 화면을 꺼서 뒤로 가는 경우는 모른다 | 17 기기에서 확인(홈·화면 끔·다른 탭, 멈춘 뒤 다시 틀기). 문서의 권고는 앞에 있을 때 미리 세우는 것 — 지금 설계('뒤에 있을 때만 알림')와 맞선다 |
+| **인증서 투명성(CT) 기본 켬**·ECH | 중계 → 사용자의 프록시(TLS)와 앱의 https. 공인 인증서면 통과할 것으로 본다 | 실제 프록시로 확인(사용자). 문제면 네트워크 보안 설정에서 끈다 |
+
+닿지 않는다고 본 것 — 포그라운드 서비스의 종류·시한(17 에 새 변경 없음), 큰 화면의 방향 고정 무시(폰은 예외), 뒤에서 띄우기(`IntentSender` 를 쓰지 않는다), 알림의
+사용자 지정 뷰, 타일·MediaStore·SAF·예측 뒤로 가기·16 KB. 실험실: 17 + targetSdk 37 에서는 에뮬레이터의 `10.0.2.2`(10/8)에도 그 권한이 든다.
 
 ## 모듈
 
@@ -1021,8 +1035,8 @@ user-scalable=no">`)이고 **WebView 에는 크롬의 '확대/축소 강제 사�
 
 ## 갤러리 받기 — pixiv·hitomi
 
-사용자 결정은 위 표의 '갤러리 받기'. 데스크톱 다운로더(`Repositories/iroiro-downloader` 의 옛 `extractors/pixiv.py`·`hitomi.py` — 지운 코드는 git
-이력에 있다)의 동작을 옮기되 브라우저에 맞게 바꿨다. **새 의존 없음.** 사이트 로직은 `:core` 의 `sites/`(순수 JVM — 소켓을 열지 않고 앱이 주는
+사용자 결정은 위 표의 '갤러리 받기'. 옛 데스크톱 다운로더(iroiro-downloader 의 `extractors/pixiv.py`·`hitomi.py` — 그 프로젝트는 2026-11-08 에 저장소에서
+걷었다, 사용자: 불필요)의 동작을 옮기되 브라우저에 맞게 바꿨다. **새 의존 없음.** 사이트 로직은 `:core` 의 `sites/`(순수 JVM — 소켓을 열지 않고 앱이 주는
 `SiteFetch` 로만 묻는다), 받기·목록·알림·묻기는 앱(`DownloadCenter` 의 `Kind.SET`·`GalleryRules`·`GalleryPrompt`·`DownloadSets`).
 
 ### 길과 들어가는 길
@@ -1999,7 +2013,7 @@ WebView 마다 처음에 한 번만 정한다(`WebViewCompat.setProfile` — 탭
 
 ## 데스크톱 다운로더에서 옮기지 않은 것
 
-데스크톱 다운로더(`Repositories/iroiro-downloader`)의 일반 기능(HLS·DASH·직접 파일·AES-128·소리 합치기·이어받기)은 이 앱에 이미 있고 페이지의 쿠키·
+옛 데스크톱 다운로더(iroiro-downloader — 2026-11-08 에 저장소에서 걷었다)의 일반 기능(HLS·DASH·직접 파일·AES-128·소리 합치기·이어받기)은 이 앱에 이미 있고 페이지의 쿠키·
 Referer·UA 가 그대로 붙는다. 옮긴 것은 다운로더가 사이트 로직을 직접 지은 pixiv·hitomi 뿐이다('갤러리 받기'). 옮기지 않은 것과 까닭(바깥 사실은 2026-10
 조회 — 법률 자문 아님):
 

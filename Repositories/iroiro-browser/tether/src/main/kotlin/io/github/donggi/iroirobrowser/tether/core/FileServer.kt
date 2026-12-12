@@ -565,7 +565,7 @@ class FileServer(
         }
         val size = Thumbnails.clampSize(request.query("size")?.toIntOrNull())
         val key = thumbnails?.key(target, size)
-        var bytes = key?.let { thumbnails?.get(it) }
+        var bytes = key?.let { thumbnails.get(it) }
         if (bytes == null) {
             if (!thumbGate.tryAcquire(THUMB_WAIT_SECONDS, TimeUnit.SECONDS)) {
                 sendStatus(output, 503)
@@ -579,7 +579,7 @@ class FileServer(
             } finally {
                 thumbGate.release()
             }
-            if (bytes != null && bytes.size <= Thumbnails.MAX_BYTES && Thumbnails.sniff(bytes) != null && key != null) thumbnails?.put(key, bytes)
+            if (bytes != null && bytes.size <= Thumbnails.MAX_BYTES && Thumbnails.sniff(bytes) != null && key != null) thumbnails.put(key, bytes)
         }
         val mime = bytes?.let { Thumbnails.sniff(it) }
         if (bytes == null || mime == null || bytes.size > Thumbnails.MAX_BYTES) {

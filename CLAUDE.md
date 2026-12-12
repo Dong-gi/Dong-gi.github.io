@@ -17,7 +17,7 @@ Pug → 정적 HTML 개인 블로그. `pugs/**/*.pug` 가 `posts/**/*.html` 로 
 | `d2/` | 상자·화살표 도식의 **D2 소스**와 산출 SVG |
 | `source/` | 빌드 스크립트, 레이아웃(`skeleton.pug`), CSS/JS, 색인 데이터 |
 | `imgs/` | 사진·스크린샷. **`build-img` 가 여기서 제자리 변환한다**(아래 이미지 절) |
-| `Repositories/` | 글에서 인용하는 코드 원본(`JavaScript/`·`Node/`·`Single/` — `+codeBtn('/Repositories/…')` 가 연다)과 개인 프로젝트(`iroiro-browser`·`iroiro-viewer`·`iroiro-downloader`) |
+| `Repositories/` | 글에서 인용하는 코드 원본(`JavaScript/`·`Node/`·`Single/` — `+codeBtn('/Repositories/…')` 가 연다)과 개인 프로젝트(`iroiro-browser`·`iroiro-viewer`) |
 | `404.html`, `robots.txt` | 손으로 쓰는 정적 파일. 둘 다 `/sitemap.txt` 를 가리킨다 |
 | `index.pug` | 첫 화면 원본 |
 | `scripts/` | 품질 검사와 도구 |
