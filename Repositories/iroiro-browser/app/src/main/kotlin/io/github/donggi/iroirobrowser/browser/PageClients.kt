@@ -5,9 +5,12 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Message
+import android.os.SystemClock
 import android.view.View
 import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
@@ -43,9 +46,20 @@ interface PageHost {
 
     /** 인증서 오류(넘기지 않는다) — 주 문서의 것인지는 화면이 가린다(하위 자원 하나의 인증서로 쪽 전체가 막힌 것처럼 보이지 않게). */
     fun onSslError(tab: Tab, url: String)
-    fun askSiteLogin(host: String, realm: String, handler: HttpAuthHandler)
-    fun askExternal(url: String)
-    fun openWindow(opener: Tab, resultMsg: Message): Boolean
+    /** 사이트의 HTTP 인증(401) — [tab] 이 지금 탭이 아니거나 [host] 가 그 탭의 주 문서와 다른 사이트면 묻지 않고 취소한다. */
+    fun askSiteLogin(tab: Tab, host: String, realm: String, handler: HttpAuthHandler)
+
+    /** 다른 앱으로 열지 묻는다 — [tab] 이 지금 탭이 아니면 묻지 않는다. 받을 앱이 없을 때의 대신 열 주소는 [tab] 에. */
+    fun askExternal(tab: Tab, url: String)
+
+    /** 새 창 — [userGesture] 면 그 새 탭의 첫 이동을 사용자가 시작한 사슬로 친다([Tab.userNavAt]). */
+    fun openWindow(opener: Tab, resultMsg: Message, userGesture: Boolean): Boolean
+
+    /**
+     * 쪽의 JS 대화상자(alert·confirm·prompt·떠나기 확인) — **늘 [result] 를 끝낸다**. 지금 탭이 아니면 띄우지 않고 취소한다, 같은 쪽이 짧은 사이에
+     * 거듭 띄우면 저절로 닫는다([PageDialogs.JsGate]). [url] 은 청한 틀의 주소(제목에 그 호스트).
+     */
+    fun jsDialog(tab: Tab, kind: PageDialogs.JsKind, url: String, message: String, defaultValue: String?, result: JsResult)
 
     /** 사용자가 누르지 않은 팝업을 열어도 되는가 — 그 사이트를 허용했을 때만. */
     fun popupAllowed(opener: Tab): Boolean
@@ -70,10 +84,10 @@ interface PageHost {
 /**
  * 탭의 WebViewClient. 브라우저로서의 결정이 여기 있다:
  *
- * - **프록시 인증**: 중계의 407(무작위 realm 으로 가린다)에만 중계 계정으로 답한다. 그 밖의 인증 요청은 사이트의 401 이다 — 사용자에게
- *   묻는다. 원격 프록시의 계정은 WebView 에 아예 없다(중계가 붙인다).
+ * - **프록시 인증**: 중계의 407(무작위 realm 으로 가린다)에만 중계 계정으로 답한다. 그 밖의 인증 요청은 사이트의 401 이다 — 지금 탭이고 주
+ *   문서와 같은 사이트일 때만 사용자에게 묻는다(아니면 취소 — [PageDialogs.siteLoginAllowed]). 원격 프록시의 계정은 WebView 에 아예 없다(중계가 붙인다).
  * - **SSL 오류는 넘기지 않는다**(크롬처럼 '그래도 열기' 를 두지 않는다).
- * - WebView 가 다루지 않는 스킴은 [ExternalLinks] 의 규칙대로 사용자에게 묻는다.
+ * - WebView 가 다루지 않는 스킴은 [ExternalLinks] 의 규칙대로 사용자에게 묻는다 — 누른 이동이 연 사슬을 탭에 적어 둔다([Tab.userNavAt]).
  */
 // MissingOnRenderProcessGone: 아래에 있다 — androidx.webkit 1.17 의 lint 가 Kotlin 의 상위 생성자 호출을 맨 WebViewClient 로 잘못 읽는다.
 @SuppressLint("MissingOnRenderProcessGone")
@@ -88,16 +102,40 @@ class PageClient(private val host: PageHost, private val tab: Tab) : WebViewClie
             if (++relayAttempts <= MAX_RELAY_ATTEMPTS) handler.proceed(relay.sessionUser, relay.sessionPassword) else handler.cancel()
             return
         }
-        host.askSiteLogin(authHost, realm, handler)
+        host.askSiteLogin(tab, authHost, realm, handler)
     }
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? = host.intercept(tab, request)
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val url = request.url
+        val now = SystemClock.elapsedRealtime()
+        if (request.isForMainFrame) {
+            // 누른 이동은 사슬을 열고, 넘겨주기와 사슬 안의 누르지 않은 이동은 잇고, 표가 없을 때의 누르지 않은 새 이동(쪽의 스크립트)은 끊는다 —
+            // 그 사슬의 넘겨주기만 다른 앱으로 열지 묻는다. 사슬이 지나간 웹 홉의 호스트는 묻는 창의 제목에(userNavLastHost).
+            when (ExternalLinks.chainStep(request.hasGesture(), request.isRedirect, tab.userNavAt, now)) {
+                ExternalLinks.Chain.START -> {
+                    tab.userNavAt = now
+                    tab.userNavHost = PageDialogs.hostOf(tab.committedUrl)
+                    tab.userNavLastHost = ""
+                    // 눌러 다른 사이트로 가면 사용자가 고른 JS 대화상자 막기를 푼다(JsGate.pressedTo).
+                    if (ExternalLinks.isHttp(url.toString())) tab.jsDialogs.pressedTo(tab.userNavHost, PageDialogs.hostOf(url.toString()))
+                }
+                ExternalLinks.Chain.KEEP -> Unit
+                ExternalLinks.Chain.BREAK -> {
+                    tab.userNavAt = 0
+                    tab.userNavLastHost = ""
+                }
+            }
+            if (ExternalLinks.isHttp(url.toString())) tab.userNavLastHost = PageDialogs.hostOf(url.toString())
+        }
         if (ExternalLinks.isWebScheme(url)) return false
-        // 다른 앱으로: 주 프레임에서, 사용자가 누른 것(또는 그 넘겨주기)만 묻는다. 그 밖은 조용히 막는다.
-        if (request.isForMainFrame && (request.hasGesture() || request.isRedirect)) host.askExternal(url.toString())
+        // 다른 앱으로: 주 프레임에서, 사용자가 누른 것(또는 누름·주소창으로 시작한 사슬의 넘겨주기)만 묻는다. 그 밖은 조용히 막는다.
+        if (ExternalLinks.mayAsk(request.isForMainFrame, request.hasGesture(), request.isRedirect, tab.userNavAt, now)) {
+            // 한 사슬에서 한 번만 묻는다 — 물었으면 표를 지운다(쪽이 같은 사슬로 창을 쌓지 못하게).
+            tab.userNavAt = 0
+            host.askExternal(tab, url.toString())
+        }
         return true
     }
 
@@ -183,7 +221,7 @@ class PageNavigation private constructor(private val host: PageHost, private val
     }
 }
 
-/** 탭의 WebChromeClient — 진행·제목·새 창·전체 화면·파일 고르기, 그리고 권한(보호된 미디어만 준다). */
+/** 탭의 WebChromeClient — 진행·제목·새 창·전체 화면·파일 고르기·JS 대화상자, 그리고 권한(보호된 미디어만 준다). */
 class PageChrome(private val host: PageHost, private val tab: Tab) : WebChromeClient() {
 
     override fun onProgressChanged(view: WebView, newProgress: Int) {
@@ -200,7 +238,7 @@ class PageChrome(private val host: PageHost, private val tab: Tab) : WebChromeCl
             host.onPopupBlocked(tab)
             return false
         }
-        return host.openWindow(tab, resultMsg)
+        return host.openWindow(tab, resultMsg, isUserGesture)
     }
 
     override fun onCloseWindow(window: WebView) {
@@ -213,6 +251,27 @@ class PageChrome(private val host: PageHost, private val tab: Tab) : WebChromeCl
 
     override fun onHideCustomView() {
         host.hideCustomView()
+    }
+
+    // JS 대화상자 — 넷 다 화면이 띄우거나 저절로 끝낸다(WebView 의 기본 창은 지금 탭인지·몇 번째인지 보지 않는다).
+    override fun onJsAlert(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
+        host.jsDialog(tab, PageDialogs.JsKind.ALERT, url.orEmpty(), message.orEmpty(), null, result)
+        return true
+    }
+
+    override fun onJsConfirm(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
+        host.jsDialog(tab, PageDialogs.JsKind.CONFIRM, url.orEmpty(), message.orEmpty(), null, result)
+        return true
+    }
+
+    override fun onJsPrompt(view: WebView, url: String?, message: String?, defaultValue: String?, result: JsPromptResult): Boolean {
+        host.jsDialog(tab, PageDialogs.JsKind.PROMPT, url.orEmpty(), message.orEmpty(), defaultValue, result)
+        return true
+    }
+
+    override fun onJsBeforeUnload(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
+        host.jsDialog(tab, PageDialogs.JsKind.BEFORE_UNLOAD, url.orEmpty(), message.orEmpty(), null, result)
+        return true
     }
 
     override fun onShowFileChooser(

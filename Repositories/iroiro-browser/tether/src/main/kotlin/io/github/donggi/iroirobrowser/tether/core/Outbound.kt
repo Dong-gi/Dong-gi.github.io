@@ -21,7 +21,7 @@ interface Outbound {
     /** 차단 TCP 연결 — 이미 거른 주소 객체로만(이름을 다시 풀지 않는다). */
     fun connect(address: InetAddress, port: Int, timeoutMs: Int): Socket
 
-    /** 원격 쪽 UDP 소켓(와일드카드·임의 포트). */
+    /** 원격 쪽 UDP 소켓(와일드카드·임의 포트). 누구나 그 포트로 보낼 수 있어 받은 것의 출발지는 [Socks5Server] 가 거른다. */
     fun openUdp(): DatagramSocket
 
     companion object {

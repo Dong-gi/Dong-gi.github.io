@@ -18,6 +18,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -28,13 +31,20 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * **쓰기가 밀리면 버린다**(받은 만큼만): 아직 쓰지 못한 바이트가 [MAX_PENDING] 을 넘으면 초기 조각이 아닌 덩이는 버리고 [dropped] 에 센다 — 대기열에
  * 끝이 없으면 쪽이 디스크보다 빨리 넣을 때 메모리가 바닥난다. 초기 조각은 버리지 않는다(버리면 뒤 조각들이 앞
- * 화질의 초기 조각으로 읽혀 깨진다) — 다만 그것도 [MAX_PENDING_INIT] 까지만이다(초기 조각 꼴은 쪽이 지을 수 있다).
+ * 화질의 초기 조각으로 읽혀 깨진다) — 다만 그것도 [MAX_PENDING_INIT] 까지만이다(초기 조각 꼴은 쪽이 지을 수 있다). 대기는 바이트에 덩이마다
+ * [CHUNK_OVERHEAD] 를 더해 센다 — 1 바이트 덩이 수십만 개는 바이트로는 작아도 줄 선 일감만으로 메모리를 쓴다.
+ *
+ * **바이트도 덩이도 쪽이 정한다** — 그래서 상한으로 묶는다([writable]): 버퍼마다 덩이 [MAX_RUNS_PER_BUFFER] 개·가로채기 전체 [MAX_RUNS] 개, 디스크에
+ * 쓴 것 [MAX_SESSION_BYTES](덩이마다 앞에 다시 적은 초기 조각 포함 — `timestampOffset` 만 바꿔 1 바이트씩 넣으면 덩이마다 초기 조각 전체를 다시
+ * 쓴다), 그리고 저장소에 빈 자리를 남긴다([reserveFor] — 시작할 때 빈 자리의 절반, 200 MB..1 GB). 닿으면 더 받지 않고 한 번 알린다(쓰기
+ * 실패와 같은 꼴 — 막대의 '버림'). 통로를 같은 사이트의 틀로 좁히지 않는다 — 다른 사이트에 퍼간 재생기도 받아야 한다.
  *
  * **영상마다**(MediaSource — 같은 사이트 안에서 다음 영상으로 가면 새 것이다) 처음 잡힌 때와 그때의 페이지 제목을 적는다([Clip]). 저장할 때
  * 고르고 그 제목이 이름이 된다. 막대에는 저장하면 담길 크기를
  * 보인다([savables]).
  *
- * **되살리기**: 무엇을 어디에 썼는지(버퍼·덩이·영상의 제목)를 폴더의 `meta.json` 에 적어 둔다(바뀔 때, 많아야 [META_MS] 에 한 번). 시스템이
+ * **되살리기**: 무엇을 어디에 썼는지(버퍼·덩이·영상의 제목)를 폴더의 `meta.json` 에 적어 둔다(바뀌면 많아야 [META_MS] 에 한 번 — 덩이를 열 때도
+ * 묶는다, 열 때마다 적으면 덩이 수의 제곱이다. 마지막 바뀜도 [META_MS] 뒤에 적힌다). 시스템이
  * 앱을 정리해도 다음에 뜰 때 그것으로 저장한다([restore]).
  *
  * 저장([job])은 일꾼에서: 고른 영상(없으면 담길 것이 가장 많은 것)의 버퍼마다 **같은 초기 조각의 덩이들**(같은 화질 — 바이트가 가장 많은 무리)만
@@ -94,23 +104,53 @@ class CaptureSession(
     @Volatile var drm = false
     @Volatile var closed = false
 
-    /** 쓰기가 밀려 버린 바이트(메인 스레드가 센다). */
-    @Volatile var dropped = 0L
-        private set
-
     /** 쓰기가 실패했다(저장 공간이 찼다 등) — 그 뒤로는 받지 않고 버린다(줄 서 있던 덩이도). 받은 데까지는 온전하다. */
     @Volatile private var writeFailed = false
 
-    /** 쓰기 실패를 한 번 알렸다(메인 스레드) — 앞서 밀려서 버린 적이 있어도 따로 알린다. */
+    /** 상한([writable])에 닿았다 — 그 뒤로는 받지 않고 버린다(쓰기 실패와 같은 꼴). 받은 데까지는 온전하다. */
+    @Volatile private var limitHit = false
+
+    /** 쓰기 실패·상한을 한 번 알렸다(메인 스레드) — 앞서 밀려서 버린 적이 있어도 따로 알린다. */
     private var failNoticed = false
 
     val started = SystemClock.elapsedRealtime()
 
+    /** 아직 쓰지 못한 것 — 바이트와 덩이마다 [CHUNK_OVERHEAD]. */
     private val pending = AtomicLong()
-    private val writer: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "web-capture").apply { isDaemon = true } }
+
+    /** 일꾼이 버린 바이트(줄 서 있다가 쓰기 실패·상한 뒤라 쓰지 않은 것). */
+    private val droppedOnWriter = AtomicLong()
+
+    /**
+     * 일꾼. 닫는 정책은 기본값 그대로 둔다 — 안드로이드의 [ScheduledThreadPoolExecutor] 는 `executeExistingDelayedTasksAfterShutdownPolicy` 를
+     * 끄면 닫을 때 지연 0 으로 넣은 `execute` 일감까지 취소한다(b/202927404 — 자바의 것과 다르다). 그러면 버리기의 지우기·닫기의 `meta.json` 이
+     * 돌지 않는다. 닫은 뒤의 미뤄 둔 적기는 [finished] 가 막는다.
+     */
+    private val writer = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "web-capture").apply { isDaemon = true } }
+
+    /**
+     * 마지막 일감(지우기·닫기·저장으로 넘기기)이 돌았다 — 그 뒤에 도는 미뤄 둔 `meta.json` 적기는 아무것도 하지 않는다(지운 폴더에 `meta.json` 을
+     * 다시 만들면 다음에 뜰 때 버린 가로채기를 또 묻는다).
+     */
+    @Volatile
+    private var finished = false
+
+    /** 미뤄 둔 `meta.json` 적기 — 마지막 일감이 취소한다(일꾼). */
+    private var metaFuture: ScheduledFuture<*>? = null
 
     /** 마지막으로 `meta.json` 을 적은 때 — 일꾼. */
     private var metaAt = 0L
+
+    /** 파일에 쓴 바이트의 합(다시 적은 초기 조각 포함)·덩이의 합 — 일꾼. */
+    private var diskBytes = 0L
+    private var runCount = 0
+
+    /** 저장소의 빈 자리 — [META_MS] 에 한 번 묻고 그 사이에 쓴 만큼 뺀다(일꾼). */
+    private var freeBytes = Long.MAX_VALUE
+    private var freeAt = Long.MIN_VALUE / 2
+
+    /** 저장소에 남길 빈 자리 — 처음 물을 때의 빈 자리로 정한다([reserveFor] — 일꾼). */
+    private var reserve = MIN_FREE_BYTES
 
     init {
         dir.mkdirs()
@@ -123,7 +163,7 @@ class CaptureSession(
         if (!admits(buffers.size, buffers.containsKey(sb))) return
         val key = "$frame:$ms"
         clips.putIfAbsent(key, Clip(key, title.take(MAX_TITLE), System.currentTimeMillis()))
-        if (buffers.putIfAbsent(sb, Buffer(sb, key, mime.take(MAX_MIME), File(dir, "sb-$sb.bin"))) == null) execute { saveMeta() }
+        if (buffers.putIfAbsent(sb, Buffer(sb, key, mime.take(MAX_MIME), File(dir, "sb-$sb.bin"))) == null) execute { metaChanged() }
     }
 
     fun changeType(sb: Int, mime: String) {
@@ -146,36 +186,41 @@ class CaptureSession(
         if (closed) return false
         val length = (data.size - offset).toLong()
         if (length <= 0) return false
-        if (writeFailed) {
-            // 쓰지 못했다 — 더 받지 않는다. 처음이면 알린다(버린 크기는 막대에 보인다).
+        if (writeFailed || limitHit) {
+            // 쓰지 못했거나 상한에 닿았다 — 더 받지 않는다. 처음이면 알린다(버린 크기는 막대에 보인다).
             val first = !failNoticed
             failNoticed = true
-            dropped += length
+            droppedHere += length
             return first
         }
         if (!buffers.containsKey(sb)) {
             // 받지 않은 버퍼([MAX_BUFFERS] 를 넘었다)의 덩이 — 말없이 버리지 않고 버린 크기에 센다(처음이면 알린다).
             val first = dropped == 0L
-            dropped += length
+            droppedHere += length
             return first
         }
+        // 대기는 덩이마다 [CHUNK_OVERHEAD] 를 더해 센다(머리말).
+        val cost = length + CHUNK_OVERHEAD
         val waiting = pending.get()
-        if (waiting + length > MAX_PENDING) {
+        if (waiting + cost > MAX_PENDING) {
             val b = buffers[sb]
             val init = b != null && b.needsInit && MseSegments.initLength(b.mime, data, offset) > 0
             // 초기 조각도 [MAX_PENDING_INIT] 까지만 — 초기 조각 꼴은 쪽이 지을 수 있다([accepts]).
-            if (!accepts(waiting, length, init)) {
+            if (!accepts(waiting, cost, init)) {
                 val first = dropped == 0L
-                dropped += length
+                droppedHere += length
                 return first
             }
         }
-        pending.addAndGet(length)
+        pending.addAndGet(cost)
         val queued = execute {
             try {
                 val b = buffers[sb]
-                // 앞 덩이의 쓰기가 실패했으면 줄 서 있던 덩이도 쓰지 않는다 — 쓰면 가운데가 빈 파일이 된다.
-                if (writeFailed) return@execute
+                // 앞 덩이의 쓰기가 실패했거나 상한에 닿았으면 줄 서 있던 덩이도 쓰지 않는다 — 쓰면 가운데가 빈 파일이 된다.
+                if (writeFailed || limitHit) {
+                    droppedOnWriter.addAndGet(length)
+                    return@execute
+                }
                 if (b == null) trace("capture data for unknown sb=$sb") else write(b, tsoSeconds, data, offset)
             } catch (e: IOException) {
                 // 쓰지 못했다(저장소가 찼다 등) — 장부는 write 가 되돌렸다. 더 받지 않고 다음 덩이에서 한 번 알린다. 저장하면 받은 데까지 담긴다.
@@ -184,12 +229,18 @@ class CaptureSession(
             } catch (e: RuntimeException) {
                 trace("capture write failed ${e.javaClass.simpleName} ${e.message}")
             } finally {
-                pending.addAndGet(-length)
+                pending.addAndGet(-cost)
             }
         }
-        if (!queued) pending.addAndGet(-length)
+        if (!queued) pending.addAndGet(-cost)
         return false
     }
+
+    /** 쓰기가 밀려·실패해·상한에 닿아 버린 바이트(막대의 '버림'). */
+    val dropped: Long get() = droppedHere + droppedOnWriter.get()
+
+    /** 메인 스레드가 버린 바이트. */
+    @Volatile private var droppedHere = 0L
 
     private fun write(b: Buffer, tsoSeconds: Double, data: ByteArray, offset: Int) {
         val length = data.size - offset
@@ -217,6 +268,14 @@ class CaptureSession(
             }
             else -> opened = false
         }
+        val adding = (prefix?.size ?: 0).toLong() + length
+        if (!writable(diskBytes, adding, b.runs.size, runCount, opened, freeSpace(), reserve)) {
+            // 상한에 닿았다 — 이 덩이부터 쓰지 않는다(받은 데까지는 온전하다). 메인 스레드가 다음 덩이에서 한 번 알린다.
+            limitHit = true
+            droppedOnWriter.addAndGet(length.toLong())
+            trace("capture limit disk=$diskBytes runs=$runCount")
+            return
+        }
         try {
             prefix?.let { out.write(it) }
             out.write(data, offset, length)
@@ -225,12 +284,57 @@ class CaptureSession(
             throw e
         }
         if (newInit != null) b.lastInit = newInit
-        if (opened) b.runs += Buffer.Run(b.bytes, 0, tsoUs, hash)
-        val wrote = (prefix?.size ?: 0) + length
-        b.bytes += wrote
-        b.grow(b.runs.last(), wrote.toLong())
+        if (opened) {
+            b.runs += Buffer.Run(b.bytes, 0, tsoUs, hash)
+            runCount++
+        }
+        b.bytes += adding
+        diskBytes += adding
+        freeBytes -= adding
+        b.grow(b.runs.last(), adding)
         b.lastTsoUs = tsoUs
-        if (opened || SystemClock.elapsedRealtime() - metaAt >= META_MS) saveMeta()
+        metaChanged()
+    }
+
+    /** 저장소의 빈 자리(어림) — [META_MS] 에 한 번 묻는다(일꾼). 묻지 못하면 모르는 것으로(막지 않는다). */
+    private fun freeSpace(): Long {
+        val now = SystemClock.elapsedRealtime()
+        if (now - freeAt >= META_MS) {
+            val first = freeAt == Long.MIN_VALUE / 2
+            freeAt = now
+            freeBytes = dir.usableSpace.takeIf { it > 0 } ?: Long.MAX_VALUE
+            if (first) reserve = reserveFor(freeBytes)
+        }
+        return freeBytes
+    }
+
+    /**
+     * 장부가 바뀌었다 — `meta.json` 을 적되 [META_MS] 에 한 번까지(일꾼). 지금 적을 수 없으면 그때 적도록 한 번 걸어 둔다 — 마지막 바뀜이
+     * 적히지 않은 채 남지 않게.
+     */
+    private fun metaChanged() {
+        if (finished) return
+        val wait = META_MS - (SystemClock.elapsedRealtime() - metaAt)
+        if (wait <= 0) {
+            saveMeta()
+            return
+        }
+        if (metaFuture != null) return
+        metaFuture = try {
+            writer.schedule({
+                metaFuture = null
+                if (!finished) saveMeta()
+            }, wait, TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {
+            null
+        }
+    }
+
+    /** 마지막 일감의 머리 — 미뤄 둔 적기를 거두고 더 적지 않게 한다(일꾼). */
+    private fun finish() {
+        finished = true
+        metaFuture?.cancel(false)
+        metaFuture = null
     }
 
     /** 저장하면 담길 것 — 영상(MediaSource)마다, 많은 것부터. 아직 담긴 것이 없으면 빈 목록. */
@@ -243,7 +347,7 @@ class CaptureSession(
     /** 저장 — 일꾼에서 부른다(덩이의 첫 시각을 읽는다). [ms] 는 고른 영상(없으면 담길 것이 가장 많은 것). */
     fun job(ms: String?, audioOnly: Boolean): DownloadCenter.RemuxJob {
         // 쓰기가 다 끝나기를 기다리고 일꾼을 닫는다.
-        if (!writer.isShutdown) writer.submit { closeFiles(); saveMeta() }.get()
+        if (!writer.isShutdown) writer.submit { finish(); closeFiles(); saveMeta() }.get()
         writer.shutdown()
         val pick = ms ?: savables().firstOrNull()?.clip?.ms
         val chosen = buffers.values.filter { it.bytes > 0 && it.ms == pick }
@@ -264,17 +368,16 @@ class CaptureSession(
         else -> Remux.Container.FMP4
     }
 
-    /** 버퍼 하나의 줄기 — 같은 초기 조각 무리 가운데 바이트가 가장 많은 것, 첫 시각 차례, 같은 시각은 한 번. */
+    /**
+     * 버퍼 하나의 줄기 — 같은 초기 조각 무리 가운데 바이트가 가장 많은 것, 첫 시각 차례, 같은 시각은 한 번. 첫 시각을 읽어 차례로 놓는 일은 담을 때
+     * [Remux] 가 한다([Remux.Source.sortByFirstTime] — 저장을 그만두면 그 자리에서 멈춘다. 덩이가 수만 개일 수 있다).
+     */
     private fun source(b: Buffer, type: Int): Remux.Source {
         val container = containerOf(b)
         val group = b.runs.groupBy { it.initKey }.maxByOrNull { (_, runs) -> runs.sumOf { it.length } }?.value ?: emptyList()
         val runs = group.map { Remux.Run(b.file, container, it.start, it.length, it.tsoUs) }
-            .map { it to (Remux.firstTimeUs(it, type) ?: Long.MAX_VALUE) }
-            .filter { it.second != Long.MAX_VALUE }
-            .sortedBy { it.second }
-            .map { it.first }
         val seen = HashSet<Long>()
-        return Remux.Source(runs, type, skip = { _, timeUs -> !seen.add(timeUs) })
+        return Remux.Source(runs, type, skip = { _, timeUs -> !seen.add(timeUs) }, sortByFirstTime = true)
     }
 
     /** 담지 못할 때 남길 것 — 그 버퍼의 가장 긴 덩이를 그대로(초기 조각 + 조각들 — 홀로 재생된다). */
@@ -313,7 +416,7 @@ class CaptureSession(
     /** 버린다(저장하지 않고). */
     fun discard() {
         closed = true
-        if (!execute { closeFiles(); dir.deleteRecursively() }) dir.deleteRecursively()
+        if (!execute { finish(); closeFiles(); dir.deleteRecursively() }) dir.deleteRecursively()
         writer.shutdown()
     }
 
@@ -325,7 +428,7 @@ class CaptureSession(
     /** 화면이 사라진다 — 더 받지 않고 **파일은 남긴다**(다음에 뜰 때 저장할지 묻는다 — [CaptureRecovery]). */
     fun release() {
         closed = true
-        execute { closeFiles(); saveMeta() }
+        execute { finish(); closeFiles(); saveMeta() }
         writer.shutdown()
     }
 
@@ -376,14 +479,55 @@ class CaptureSession(
         const val MAX_TITLE = 300
 
         /**
-         * 덩이를 쓰기에 넘길까 — [pending] 은 아직 쓰지 못한 바이트, [length] 는 이 덩이, [init] 은 덩이의 앞이 초기 조각인가. [MAX_PENDING] 안이면
-         * 받고, 넘으면 초기 조각이 든 덩이만 [MAX_PENDING_INIT] 까지 받는다.
+         * 덩이를 쓰기에 넘길까 — [pending] 은 아직 쓰지 못한 것, [cost] 는 이 덩이(바이트 + [CHUNK_OVERHEAD]), [init] 은 덩이의 앞이 초기 조각인가.
+         * [MAX_PENDING] 안이면 받고, 넘으면 초기 조각이 든 덩이만 [MAX_PENDING_INIT] 까지 받는다.
          */
-        internal fun accepts(pending: Long, length: Long, init: Boolean): Boolean =
-            pending + length <= MAX_PENDING || (init && pending + length <= MAX_PENDING_INIT)
+        internal fun accepts(pending: Long, cost: Long, init: Boolean): Boolean =
+            pending + cost <= MAX_PENDING || (init && pending + cost <= MAX_PENDING_INIT)
 
         /** 버퍼를 새로 받을까 — 이미 아는 버퍼([known])는 늘 받고, 새 버퍼는 [MAX_BUFFERS] 까지. */
         internal fun admits(count: Int, known: Boolean): Boolean = known || count < MAX_BUFFERS
+
+        /**
+         * 대기에 덩이 하나마다 더하는 바이트 — 줄 선 일감·덩이의 배열 머리 따위. 바이트만 세면 1 바이트 덩이 수십만 개가 [MAX_PENDING] 에 닿지
+         * 않은 채 메모리를 쓴다.
+         */
+        const val CHUNK_OVERHEAD = 256L
+
+        /** 버퍼 하나의 덩이 수 — 초기 조각이 오거나 `timestampOffset` 이 바뀔 때마다 하나다. 조각마다 그래도 2초 조각으로 아홉 시간이다. */
+        const val MAX_RUNS_PER_BUFFER = 16_384
+
+        /** 가로채기 하나의 덩이 수 합 — `meta.json` 이 덩이마다 한 줄이라 그 크기를 묶는다. */
+        const val MAX_RUNS = 32_768
+
+        /**
+         * 가로채기 하나가 디스크에 쓰는 바이트(덩이 앞에 다시 적은 초기 조각 포함). 담기는 길이는 비트레이트에 달렸다 — 어림으로 5 Mbps(1080p 쯤)면
+         * 세 시간 남짓, 20 Mbps(4K 쯤)면 한 시간 남짓.
+         */
+        const val MAX_SESSION_BYTES = 8L * 1024 * 1024 * 1024
+
+        /** 저장소에 남기는 빈 자리의 위 끝 — 가로채기가 기기의 저장 공간을 다 쓰지 않게(저장할 때 담을 자리도 든다). */
+        const val MIN_FREE_BYTES = 1L * 1024 * 1024 * 1024
+
+        /** 저장소에 남기는 빈 자리의 아래 끝. */
+        const val MIN_FREE_FLOOR = 200L * 1024 * 1024
+
+        /**
+         * 저장소에 남길 빈 자리 — 가로채기를 시작할 때 빈 자리 [free] 의 절반, [MIN_FREE_FLOOR]..[MIN_FREE_BYTES] 안에서. 빈 자리가 2 GB 이하면
+         * 받은 만큼을 저장할 때 담을 자리가 남는다(그보다 넓으면 1 GB 만 남기므로 [MAX_SESSION_BYTES] 까지 받은 것을 담을 자리는 장담하지 않는다).
+         * 1 GB 로 못 박으면 빈 자리가 1 GB 가 안 되는 폰은 첫 덩이부터 버린다.
+         */
+        internal fun reserveFor(free: Long): Long = (free / 2).coerceIn(MIN_FREE_FLOOR, MIN_FREE_BYTES)
+
+        /**
+         * 덩이 하나([adding] 바이트 — 앞에 다시 적을 초기 조각 포함)를 파일에 쓸까. [disk] 는 이미 쓴 바이트, [bufferRuns]·[totalRuns] 는 그 버퍼와
+         * 가로채기 전체의 덩이 수, [opening] 은 이 덩이가 새 덩이를 여는가, [free] 는 저장소의 빈 자리, [reserve] 는 남길 자리([reserveFor]).
+         * 하나라도 넘으면 false — 더 받지 않는다.
+         */
+        internal fun writable(disk: Long, adding: Long, bufferRuns: Int, totalRuns: Int, opening: Boolean, free: Long, reserve: Long): Boolean =
+            disk + adding <= MAX_SESSION_BYTES &&
+                free - adding >= reserve &&
+                (!opening || (bufferRuns < MAX_RUNS_PER_BUFFER && totalRuns < MAX_RUNS))
 
         private const val META_MS = 1_000L
         private const val KIND = "capture"

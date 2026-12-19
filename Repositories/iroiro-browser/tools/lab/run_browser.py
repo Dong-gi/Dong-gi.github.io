@@ -778,7 +778,7 @@ def main() -> None:
         wait_log(r"^state OK ", 25)
         t0 = time.time()
         adb("logcat", "-c", check=False)
-        adb("shell", "am", "start", "-W", "-n", SETUP, "--es", "adblock", "1", "--es", "adblock_list", "http://lists.lab.test:8080/lists/test.txt")
+        adb("shell", "am", "start", "-W", "-n", SETUP, "--es", "adblock", "1", "--es", "adblock_list", "https://lists.lab.test:8443/lists/test.txt")
         ready = wait_log(r"^adblock ready [1-9]", 20)
         fetched = [e for e in events_since(lab, t0) if e["kind"] == "http" and e.get("path", "").startswith("/lists/test.txt")]
         type_address(ads_page)

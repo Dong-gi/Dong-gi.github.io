@@ -25,8 +25,12 @@ class RealListsBenchmark {
             val hosts = p.network.count { it.host != null }
             val regex = p.network.count { it.regex != null }
             val noToken = p.network.count { it.host == null && it.regex == null && it.token == null }
-            println("$name: 네트워크 ${p.network.size}(호스트 $hosts · 정규식 $regex · 낱말 없음 $noToken) · 숨김 ${p.cosmetic.size} · 건너뜀 ${p.skipped}")
+            val program = p.network.sumOf { it.regex?.size ?: 0 }
+            println("$name: 네트워크 ${p.network.size}(호스트 $hosts · 정규식 $regex(명령 $program) · 낱말 없음 $noToken) · 숨김 ${p.cosmetic.size} · 건너뜀 ${p.skipped}")
+            // 목록 하나의 정규식 상한(FilterParser.MAX_REGEX_RULES·MAX_REGEX_PROGRAM)에 기본 목록은 넉넉히 든다.
+            assertTrue(regex * 10 <= FilterParser.MAX_REGEX_RULES && program * 10L <= FilterParser.MAX_REGEX_PROGRAM, "$name 의 정규식이 상한의 10분의 1을 넘는다")
         }
+        closedSelectors(files)
         println("읽기 ${(t1 - t0) / 1_000_000} ms · 엔진 ${(t2 - t1) / 1_000_000} ms · 네트워크 ${blocker.networkRuleCount} · 숨김 ${blocker.cosmeticRuleCount}")
 
         val page = blocker.page("https://www.example.com/news/1")
@@ -72,7 +76,7 @@ class RealListsBenchmark {
             val rule = blocker.shouldBlock(u, blocker.page(doc), RequestType.guess(u, "*/*", false, method))
             assertTrue(rule == null, "$method $u 를 막았다 ← ${rule?.text}")
         }
-        regexRules(files, urls + thirdParty.map { it.second })
+        regexRules(files, urls + thirdParty.map { it.second }, parsed.map { it.first to it.second }, blocker)
         longUrls(blocker, page)
     }
 
@@ -80,7 +84,7 @@ class RealListsBenchmark {
      * 정규식 규칙(되짚지 않는 엔진 [ListRegex]). 목록의 정규식 줄은 java.util.regex 가 받는 것을 모두 받아야 하고, 같은 답이어야
      * 하며, 일부러 지은 긴 주소에서도 걸음 예산 안이어야 한다(넘으면 그 규칙이 꺼진다 — 쪽이 목록의 규칙을 끌 수 없어야 한다).
      */
-    private fun regexRules(files: List<File>, sampleUrls: List<String>) {
+    private fun regexRules(files: List<File>, sampleUrls: List<String>, lists: List<Pair<String, ParsedList>>, blocker: AdBlocker) {
         val sources = files.flatMap { f -> f.readLines().mapNotNull { regexSourceOf(it.trim()) } }
         val corpus = sampleUrls.map { it.lowercase() } + listOf(
             "https://a.pussyspace.com/yip/videos/202601/02/123456789/original/12.jpg",
@@ -107,6 +111,42 @@ class RealListsBenchmark {
             "https://" + "a".repeat(16_000) + ".me/" + "b".repeat(100),
             kotlin.random.Random(3).let { r -> "https://x.test/" + String(CharArray(16_000) { "abc012./-_?=&%:".random(r) }) },
         )
+        // 요청 하나가 정규식 규칙 모두에 쓰는 걸음의 합(ListRegex.requestBudgetFor) — 목록 넷의 규칙을 다 합쳐도 일부러 지은 긴 주소에서 상한 안이어야 한다.
+        val compiled = sources.mapNotNull { ListRegex.compile(it, ignoreCase = true) }
+        var worstShare = 0.0
+        for (u in corpus + long) {
+            val sum = compiled.sumOf { it.stepsFor(u) }
+            worstShare = maxOf(worstShare, sum.toDouble() / ListRegex.requestBudgetFor(u.length))
+            assertTrue(sum <= ListRegex.requestBudgetFor(u.length), "정규식 걸음 합 $sum 이 요청의 상한을 넘는다(길이 ${u.length})")
+        }
+        println("정규식 걸음 합 / 요청의 상한: 가장 큰 것 ${"%.3f".format(worstShare)}")
+        // 목록마다 — 그 목록의 정규식 규칙들(읽은 그대로)이 요청 하나에 쓰는 걸음의 합을 규칙 하나 예산(budgetFor)의 몇 배인지로, 그리고 모든 목록을
+        // 합한 것. 이 값이 ListRegex.REQUEST_BUDGET_FACTOR·MAX_REQUEST_FACTOR·MAX_TOTAL_FACTOR 의 근거다(주석의 숫자). 들어 있는 목록 넷은 합 상한으로
+        // 깎이지 않고 제 몫을 다 받으며, 잰 걸음이 그 몫 안이어야 한다.
+        val perList = lists.map { (name, p) -> name to p.network.mapNotNull { r -> r.regex } }
+        val worstList = DoubleArray(perList.size)
+        var worstAll = 0.0
+        for (u in corpus + long) {
+            val own = ListRegex.budgetFor(u.length).toDouble()
+            var all = 0L
+            perList.forEachIndexed { i, (_, rules) ->
+                val sum = rules.sumOf { it.stepsFor(if (it.ignoreCase) u.lowercase() else u) }
+                all += sum
+                worstList[i] = maxOf(worstList[i], sum / own)
+            }
+            worstAll = maxOf(worstAll, all / own)
+        }
+        val shares = blocker.regexShares
+        assertEquals(perList.size, shares.size)
+        perList.forEachIndexed { i, (name, rules) ->
+            println("$name: 정규식 ${rules.size} · 요청 하나의 걸음 합이 규칙 하나 예산의 ${"%.3f".format(worstList[i])}배 · 몫 ${"%.2f".format(shares[i])}배")
+            val want = if (rules.isEmpty()) 0.0 else ListRegex.requestFactor(rules.size).toDouble()
+            assertEquals(want, shares[i], "$name 의 몫이 합 상한으로 깎였다")
+            assertTrue(worstList[i] <= shares[i] / 2 || rules.isEmpty(), "$name 의 걸음이 몫의 절반을 넘는다")
+        }
+        println("모든 목록: 요청 하나의 걸음 합이 규칙 하나 예산의 ${"%.3f".format(worstAll)}배 · 몫의 합 ${"%.2f".format(shares.sum())}배")
+        assertTrue(shares.sum() <= ListRegex.MAX_TOTAL_FACTOR + 1e-9)
+        assertTrue(worstAll * 2 <= ListRegex.MAX_TOTAL_FACTOR)
         var javaOk = 0
         var oursOk = 0
         var worst = 0.0
@@ -139,6 +179,33 @@ class RealListsBenchmark {
             println("걸음 하나에 ${"%.2f".format((System.nanoTime() - t0).toDouble() / 20 / steps)} ns(가장 무거운 규칙, ${u.length} 글자)")
         }
         println("정규식 줄 ${sources.size} · java.util.regex 가 받음 $javaOk · 우리 엔진이 받음 $oursOk · 일부러 지은 긴 주소에서 한 글자에 걸음 최대 ${"%.1f".format(worst)}(예산 ${ListRegex.STEPS_PER_CHAR}) — $worstAt")
+    }
+
+    /**
+     * 숨김 규칙의 닫힘 검사(FilterParser.closedSelector — 따옴표 밖의 `;`·주석 꼴·짝 없는 괄호 따위를 거른다)가 목록의 규칙을 얼마나 빼는가. 검사 전의
+     * 조건(중괄호·절차 선택자)은 지나는데 이 검사에서 빠지는 것을 센다 — 0 이어야 한다(규칙이 새로 빠지지 않는다).
+     */
+    private fun closedSelectors(files: List<File>) {
+        val dropped = ArrayList<String>()
+        var seen = 0
+        for (f in files) for (raw in f.readLines()) {
+            val line = raw.trim()
+            val i = line.indexOf('#')
+            if (i < 0 || line.startsWith("!")) continue
+            val marker = when {
+                line.startsWith("##", i) -> 2
+                line.startsWith("#@#", i) -> 3
+                else -> continue
+            }
+            if (line.substring(0, i).any { it == '/' || it == '|' || it == '$' || it == '^' || it == '@' }) continue
+            val sel = line.substring(i + marker).trim()
+            if (sel.isEmpty() || sel.startsWith("+") || sel.startsWith("^") || '{' in sel || '}' in sel) continue
+            if (FilterParser.PROCEDURAL.any { sel.contains(it, ignoreCase = true) }) continue
+            seen++
+            if (!FilterParser.closedSelector(sel)) dropped += sel
+        }
+        println("숨김 규칙 $seen 개 가운데 닫힘 검사로 빠지는 것 ${dropped.size}개 ${dropped.take(5)}")
+        assertTrue(dropped.isEmpty(), "닫힘 검사가 목록의 숨김 규칙을 뺀다: ${dropped.take(5)}")
     }
 
     /** 쪽이 지을 수 있는 아주 긴 주소(1 MB 안팎) — 엔진 전체가 곧 끝나야 한다(되풀이한 조각·낱말·긴 호스트). */

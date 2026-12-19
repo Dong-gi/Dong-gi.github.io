@@ -712,7 +712,11 @@ namespace WebTether.Tests
                     srv.ClientTimeoutMs = 400;
                     srv.ConsoleSession = () => MySession();
                     A.True(srv.Start(), "듣기");
-                    using (var silent = new NamedPipeClientStream(".", name, PipeDirection.InOut))
+                    // 신원 확인 수준으로 붙는다. 기본 생성자의 손님은 SQOS 를 싣지 않아(흉내 수준을 밝히지 않으면 Impersonation) 서버가 아무것도 읽기 전에는
+                    // ImpersonateNamedPipeClient 가 1368(ERROR_CANNOT_IMPERSONATE)로 실패하고, 그러면 토큰을 읽지 못해 무결성 0 으로 거절된다 — 시한까지
+                    // 가지 않는다(곧바로 거절 답 — 아래 '파이프의 거절'). 12-19 에 스크래치 파이프로 확인: 기본 생성자·None 은 읽기 전 1368, 한 바이트 읽은
+                    // 뒤에는 흉내가 되고 수준은 Impersonation, Identification·Impersonation 을 밝히면 읽기 전에도 된다.
+                    using (var silent = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.None, TokenImpersonationLevel.Identification))
                     {
                         silent.Connect(2000); // 붙기만 하고 요청을 보내지 않는다
                         var sw = Stopwatch.StartNew();
@@ -727,6 +731,60 @@ namespace WebTether.Tests
                         try { closed = read.Wait(3000) && read.Result == 0; }
                         catch (AggregateException) { closed = true; }
                         A.True(closed, "끊긴 손님은 끝을 읽음");
+                    }
+                }
+            });
+
+            T("파이프의 거절(12-19): 거절할 손님은 요청을 읽지 않고 곧바로 답하고 닫는다 — 아무것도 보내지 않아도 시한까지 붙잡지 않는다, 같은 까닭의 거절 기록은 초당 한 줄", () =>
+            {
+                var name = "WebTether-test-" + Guid.NewGuid().ToString("N");
+                var lines = new List<string>();
+                int handled = 0;
+                using (var srv = new PipeServer(name, PipeAcl.Build(WindowsIdentity.GetCurrent().User),
+                                                (w, q) => { Interlocked.Increment(ref handled); return new Dictionary<string, string> { { "ok", "1" } }; },
+                                                m => { lock (lines) lines.Add(m); }))
+                {
+                    srv.ClientTimeoutMs = 4000;
+                    srv.ConsoleSession = () => MySession() + 1000; // 이 프로세스가 콘솔 세션이 아닌 것으로 — 거절
+                    A.True(srv.Start(), "듣기");
+                    // 붙기만 하고 보내지 않는 손님 — 거절 답이 시한(4초)보다 훨씬 먼저 온다
+                    using (var silent = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.None, TokenImpersonationLevel.Identification))
+                    {
+                        silent.Connect(2000);
+                        var sw = Stopwatch.StartNew();
+                        Dictionary<string, string> got = null;
+                        var reading = System.Threading.Tasks.Task.Run(() => { got = PipeMessage.Read(silent); });
+                        A.True(reading.Wait(3000), "답이 오지 않음(요청을 기다렸다)");
+                        A.True(sw.ElapsedMilliseconds < 1500, "곧바로: " + sw.ElapsedMilliseconds + " ms");
+                        A.True(got != null && got.ContainsKey("error") && got["error"].StartsWith("거절: ") && got["error"].Contains("세션"), "콘솔 세션이 아니라서 거절한 답: " + (got == null ? "없음" : string.Join(",", got.Values.ToArray())));
+                    }
+                    // 묻는 쪽 — 서버가 요청을 읽지 않고 닫아도 거절 답을 받는다(쓰기가 실패해도 버퍼의 답을 읽는다)
+                    var c = new PipeClient(name) { TrustServer = (ses, pid) => null };
+                    for (int i = 0; i < 20; i++)
+                    {
+                        string err;
+                        var r = c.Send(PipeCommands.Request(PipeCommands.Status), out err);
+                        A.True(r != null && r.ContainsKey("error") && r["error"].StartsWith("거절: "), "거절 답 " + i + ": " + (r == null ? err : string.Join(",", r.Values.ToArray())));
+                    }
+                    A.Eq(0, handled, "거절한 손님의 요청은 처리하지 않음");
+                    Func<int> rejects = () => { lock (lines) return lines.Count(l => l.StartsWith("손님 거절 — ")); };
+                    A.True(rejects() <= 3, "같은 까닭의 거절 21번을 초당 한 줄로 묶음: " + rejects());
+                    Thread.Sleep(PipeServer.RejectLogQuietMs + 200);
+                    string e2;
+                    c.Send(PipeCommands.Request(PipeCommands.Status), out e2);
+                    A.WaitUntil(() => { lock (lines) return lines.Any(l => l.StartsWith("손님 거절 — 콘솔 세션이 아닌") && l.Contains("그 앞에 묶어 적지 않은 같은 거절")); }, 2000,
+                                "조용한 동안이 지나면 다시 적고 같은 까닭의 묶은 수를 붙임");
+                    // 까닭이 바뀌면 앞 까닭의 묶음을 그 까닭의 줄로 먼저 내보내고, 새 까닭의 줄에는 붙이지 않는다
+                    for (int i = 0; i < 3; i++) c.Send(PipeCommands.Request(PipeCommands.Status), out e2);
+                    srv.Identify = h => null; // '손님을 모릅니다'
+                    c.Send(PipeCommands.Request(PipeCommands.Status), out e2);
+                    A.WaitUntil(() => { lock (lines) return lines.Any(l => l.StartsWith("손님 거절 — 손님을 모릅니다")); }, 2000, "새 까닭의 줄");
+                    lock (lines)
+                    {
+                        var flush = lines.FindIndex(l => l.StartsWith("손님 거절 — 콘솔 세션이 아닌") && l.EndsWith(" · 묶어 적지 않은 같은 거절 3건") && !l.Contains("그 앞에"));
+                        var fresh = lines.FindIndex(l => l.StartsWith("손님 거절 — 손님을 모릅니다"));
+                        A.True(flush >= 0 && flush < fresh, "앞 까닭의 묶음(3건)을 먼저 그 까닭으로: " + string.Join(" | ", lines.ToArray()));
+                        A.True(!lines[fresh].Contains("묶어 적지 않은"), "새 까닭의 줄에는 붙이지 않음: " + lines[fresh]);
                     }
                 }
             });

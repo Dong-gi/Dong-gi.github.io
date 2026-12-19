@@ -21,6 +21,28 @@ class Request(
     val documentHost: String = documentHost.lowercase(Locale.ROOT)
     val thirdParty: Boolean
 
+    /**
+     * 이 요청에서 목록마다 그 목록의 정규식 규칙들이 더 쓸 수 있는 걸음([ListRegex.requestBudgetFor] — 엔진이 목록마다 그 목록의 정규식 규칙 수로
+     * 정한다. 칸은 [regexSlots] 가 정한다) — 규칙마다 쓴 만큼 줄고, 0 이하면 그 목록의 남은 정규식 규칙을 보지 않는다. 요청 하나는 한 스레드가
+     * 맞춘다(쓰는 자리는 이 요청의 것이다).
+     */
+    internal var regexLeft: LongArray = longArrayOf(ListRegex.requestBudgetFor(url.length))
+
+    /** 정규식 규칙 → [regexLeft] 의 칸(그 규칙의 목록) — 엔진이 준다. 없으면 모두 칸 0. 만든 뒤 바뀌지 않는다. */
+    internal var regexSlots: Map<NetworkRule, Int>? = null
+
+    /**
+     * 남은 걸음이 모자라 멈춘 적이 있는 규칙을 건너뛰어도 되는가 — 막는 규칙을 볼 때만 true. 예외(풀어 주기·쪽 단위)는 건너뛰지 않는다(빠지면
+     * 풀어 줄 요청을 막는다).
+     */
+    internal var skipStarved = false
+
+    /** 이 요청에서 걸음 합의 상한 탓에 보지 못한(또는 다 보지 못한) 정규식 규칙이 있었다 — 엔진이 센다([AdBlocker]). */
+    internal var regexCapped = false
+
+    /** 정규식 하나가 쓴 걸음을 받는 칸 — 규칙마다 배열을 새로 잡지 않게. */
+    internal val regexSteps = LongArray(1)
+
     init {
         val range = hostRange(urlLower)
         hostStart = range.first

@@ -17,9 +17,9 @@ debug = 4
 setuid = stunnel
 setgid = stunnel
 
-; TLS 1.2 이상만 허용
+; TLS 1.2 이상만 허용 — sslVersionMin 이 실제로 막는다. 아래 options 는 겹쳐 지킬 뿐이다.
+; NO_SSLv2 는 두지 않는다(최근 OpenSSL 에는 SSLv2 자체가 없어 그 이름을 모르는 판이 있다).
 sslVersionMin = TLSv1.2
-options = NO_SSLv2
 options = NO_SSLv3
 options = NO_TLSv1
 options = NO_TLSv1.1

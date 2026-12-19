@@ -18,13 +18,15 @@ import java.net.URL
  * 넘겨주기(리다이렉트)를 손으로 따른다: 플랫폼은 http↔https 사이를 따르지 않고, 홉마다 쿠키가 다르다([headersFor] 를 홉마다 다시 부른다).
  * **홉마다 길도 다시 고른다** — 사설망의 페이지가 인터넷으로, 인터넷이 사설망으로 넘겨줄 수 있다(앞 홉의 길을 그대로 쓰면 인터넷 주소가 바로
  * 나가거나, 사설망 주소가 원격 프록시로 가서 닿지 못한다). 넘겨주기 응답의 `Set-Cookie` 도 [onSetCookie] 로 넘긴다(브라우저의 쿠키 저장소에
- * 넣으라고). http·https 밖의 곳으로는 가지 않는다.
+ * 넣으라고). http·https 밖의 곳으로는 가지 않는다. [httpsOnly] 면 **https 밖의 홉**(처음 주소·넘겨주기 모두)에 붙지 않는다 — 광고 목록처럼
+ * 중간에서 바꿔 치면 안 되는 것(https 목록이 http 로 넘겨주면 평문으로 받게 된다).
  */
 class HttpFetcher(
     private val route: Route,
     private val connectTimeoutMs: Int = 20_000,
     private val readTimeoutMs: Int = 30_000,
     private val maxRedirects: Int = 10,
+    private val httpsOnly: Boolean = false,
 ) {
 
     /**
@@ -69,6 +71,9 @@ class HttpFetcher(
      * 쿠키 저장소·실제 연결이 호스트를 서로 다르게 읽어, 쿠키와 쪽의 머리가 엉뚱한 곳에 실린다(넘겨주기의 Location 으로 온다). 아무 데도 붙지 않았다.
      */
     class UnsafeUrl : IOException("unsafe url")
+
+    /** https 만 받는데([httpsOnly]) 이 홉이 https 가 아니다 — 아무 데도 붙지 않았다. */
+    class InsecureHop : IOException("not https")
 
     fun get(
         url: String,
@@ -125,6 +130,7 @@ class HttpFetcher(
             throw IOException("bad url", e)
         }
         if (u.protocol != "http" && u.protocol != "https") throw UnsupportedScheme(url)
+        if (!hopAllowed(u.protocol, httpsOnly)) throw InsecureHop()
         if (u.userInfo != null || !plainAuthority(u.authority.orEmpty())) throw UnsafeUrl()
         return u
     }
@@ -147,6 +153,9 @@ class HttpFetcher(
 
     companion object {
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+
+        /** 이 [scheme](소문자 — `URL.protocol`)의 홉에 붙을까 — [httpsOnly] 면 https 만. 홉마다(넘겨주기도) 연결을 열기 전에 본다. */
+        internal fun hopAllowed(scheme: String, httpsOnly: Boolean): Boolean = !httpsOnly || scheme == "https"
 
         /** [block] 이 던진 런타임 예외를 IOException 으로. */
         internal inline fun <T> guarded(block: () -> T): T = try {

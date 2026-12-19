@@ -21,8 +21,9 @@ import java.util.Locale
  *   - `GET/POST/… http://host[:port]/path HTTP/1.1` → 절대 URI 를 벗겨 origin-form 으로 원격에 넘긴다
  *
  * 인증은 없다. 머리는 바이트 단위로 읽어 본문 바이트가 스트림에 남게 하고(같은 스트림을 중계까지 넘긴다), 줄 길이·줄 수(`:` 없는 줄도
- * 센다)·다 받기까지의 시간(전체 마감 — [DeadlineInputStream])에 상한을 둔다. 요청 스머글링의 재료(CL+TE·값이 다른 CL 여럿·TE 여럿이나
- * 끝이 chunked 가 아닌 TE·겹친 Host·홀로 선 CR)는 400 으로 거절한다([framingChecked]). 막힌 목적지는 403, 풀지 못한 이름은 502 — 둘 다 까닭을
+ * 센다)·머리 전체의 바이트([MAX_HEADER_TOTAL_BYTES])·다 받기까지의 시간(전체 마감 — [DeadlineInputStream])에 상한을 둔다. 요청 스머글링의
+ * 재료(CL+TE·값이 다른 CL 여럿·TE 여럿이나 끝이 chunked 가 아닌 TE·겹친 Host·홀로 선 CR)는 400 으로 거절한다([framingChecked] — 첫
+ * 요청의 머리만 본다). 막힌 목적지는 403, 풀지 못한 이름은 502 — 둘 다 까닭을
  * 적은 본문으로 답한다.
  *
  * 상한: 동시 연결 [MAX_SESSIONS](넉넉히 — 이 PC 처럼 시스템·환경 변수의 프록시로 PC 의 앱들이 통째로 지나는 쓰임이 있다). 스레드는
@@ -55,11 +56,15 @@ class HttpProxyServer(
 
             val headers = mutableListOf<Pair<String, String>>()
             var lines = 0
+            // 머리 전체의 바이트(줄 끝 제외) — 요청 줄부터 센다. 줄·줄 수 상한만으로는 연결 하나가 그 곱(약 800 KiB)까지 쌓는다.
+            var totalBytes = requestLine.length
             while (true) {
                 val line = readHeaderLine(inp) ?: break
                 if (line.isEmpty()) break
-                // 줄을 센다 — 담은 머리 수로 세면 `:` 없는 줄(걷어 버린다)이 끝없이 이어져도 걸리지 않는다.
+                // 줄을 센다 — 담은 머리 수로 세면 `:` 없는 줄(걷어 버린다)이 끝없이 이어져도 걸리지 않는다. 총량도 같은 까닭으로 모든 줄을 센다.
                 if (++lines > MAX_HEADER_COUNT) throw HeaderTooLargeException()
+                totalBytes += line.length
+                if (totalBytes > MAX_HEADER_TOTAL_BYTES) throw HeaderTooLargeException()
                 val idx = line.indexOf(':')
                 if (idx <= 0) continue
                 headers += line.substring(0, idx).trim() to line.substring(idx + 1).trim()
@@ -107,8 +112,9 @@ class HttpProxyServer(
 
     /**
      * 요청 스머글링(desync)에 쓰이는 머리를 거절하고, 본문의 길이를 정하는 머리를 한 꼴로 고른다 — 돌려준 머리를 원격에 넘긴다. 원격의 CDN·리버스
-     * 프록시와 본문의 경계를 달리 읽는 머리가 재료다. 손님은 이미 CONNECT 로 아무 바이트나 쓸 수 있어 권한이 오르지는 않지만, 이 폰이 사용자의
-     * 통신사 IP 로 그런 공격을 세탁해 주는 경유지가 되는 것을 막는다. RFC 7230 3.3.2·3.3.3 그대로:
+     * 프록시와 본문의 경계를 달리 읽는 머리가 재료다. **첫 요청의 머리만 거르는 위생이다** — 머리 뒤에 뒤따르는 바이트(본문 자리에 이어 쓴
+     * 둘째 요청 등)와 CONNECT 터널은 보지 않고 그대로 넘기므로, 이 폰이 사용자의 통신사 IP 로 그런 공격의 경유지가 되는 것을 막지는 못한다.
+     * 손님은 이미 CONNECT 로 아무 바이트나 쓸 수 있어 이것으로 권한이 오르지도 않는다. RFC 7230 3.3.2·3.3.3 그대로:
      *
      * - `Content-Length` 와 `Transfer-Encoding` 을 **함께**(CL.TE/TE.CL) — 400.
      * - `Content-Length` 가 여럿이거나 한 줄에 쉼표로 여럿이면 — 모두 같은 십진수면 하나로 줄여 넘기고(3.3.2 가 허락한다 —
@@ -301,6 +307,13 @@ class HttpProxyServer(
 
         /** 머리 줄 수 상한(`:` 없는 줄도 센다) — 끝없이 쌓는 목록으로도 같은 OOM 에 닿고, 끝없는 줄은 일꾼을 쥔다. */
         internal const val MAX_HEADER_COUNT = 100
+
+        /**
+         * 머리 전체의 바이트 상한 — 요청 줄과 모든 머리 줄(`:` 없는 줄도)의 길이를 더한 것(줄 끝은 빼고). 줄·줄 수 상한만 있으면 연결 하나가
+         * 그 곱만큼(메모리로는 UTF-16 이라 그 두 배) 쥐고, [MAX_SESSIONS] 개가 함께 그러면 `:tether` 프로세스가 OOM 으로 죽어 PC 의 인터넷이
+         * 끊긴다. 보통 브라우저의 머리는 몇 KiB 다.
+         */
+        internal const val MAX_HEADER_TOTAL_BYTES = 64 * 1024
 
         /**
          * 이 홉에서 쓰고 원격에 넘기지 않는 머리(RFC 7230 6.1). Proxy-Authorization 은 인증을 쓰지 않는 지금도 둔다 — 자격 증명을 목적지로

@@ -295,6 +295,39 @@ namespace WebTether.Tests
                 A.True(NetState.RouteVerdict(9, 9, true) != null, "주소가 있어도 그 번호가 TUN 이면 TUN");
             });
 
+            T("tun2proxy 의 세션 줄(12-19): 'Beginning #'·'Ending #' 줄은 로그(파일·메모리)에 쓰지 않고 고리 감지에만 넘긴다, 다른 줄에 든 세션 꼴은 출발·목적지를 가린다", () =>
+            {
+                const string H = "[2026-12-19T08:16:47Z INFO  tun2proxy] ";
+                A.Eq((string)null, SessionLines.ForLog(H + "Beginning #37 TCP 10.0.0.33:58041 -> 93.184.216.34:443"), "Beginning");
+                A.Eq((string)null, SessionLines.ForLog(H + "Ending #37 TCP 10.0.0.33:58041 -> 93.184.216.34:443 with Ok(())"), "Ending");
+                A.Eq((string)null, SessionLines.ForLog("Beginning #5 UDP [fe80::2]:5 -> [2001:db8::1]:53"), "머리가 달라도(판이 바뀌어도) 버린다");
+                A.Eq("#9 TCP * -> * error \"connection refused\"", SessionLines.ForLog("#9 TCP 10.0.0.33:1 -> example.test:443 error \"connection refused\""), "다른 줄의 세션 꼴은 가림");
+                A.Eq("a #1 UDP * -> * b #2 TCP * -> *", SessionLines.ForLog("a #1 UDP 1.2.3.4:5 -> 6.7.8.9:10 b #2 TCP 1.2.3.4:6 -> x.test:1"), "여럿");
+                A.Eq("[INFO] Proxy server: socks5://192.168.49.1:1080", SessionLines.ForLog("[INFO] Proxy server: socks5://192.168.49.1:1080"), "세션 꼴이 아니면 그대로");
+                A.Eq("Beginning # TCP", SessionLines.ForLog("Beginning # TCP"), "번호가 없으면 세션 줄이 아니다");
+                A.Eq("#1 TCP", SessionLines.ForLog("#1 TCP"), "모자란 꼴은 그대로");
+                // Controller — 손님(이 PC)이 간 곳은 로그에 남지 않고, 고리 감지는 같은 줄을 본다
+                var f = new ChattyFactory(false);
+                var r = Make("session-lines", null, null, f);
+                int checks = 0;
+                r.C.PhoneRouteBroken = (h, t) => { Interlocked.Increment(ref checks); return null; };
+                Run(r.C.ConnectAsync());
+                f.Say(H + "Beginning #37 TCP 10.0.0.33:58041 -> 93.184.216.34:443");
+                f.Say(H + "Ending #37 TCP 10.0.0.33:58041 -> 93.184.216.34:443 with Ok(())");
+                f.Say(H + "Beginning #38 TCP 10.0.0.33:58042 -> 192.168.49.1:8282");
+                f.Say("[2026-12-19T08:16:48Z ERROR tun2proxy] #39 TCP 10.0.0.33:58043 -> 93.184.216.34:443 error");
+                f.Say("[2026-12-19T08:16:49Z INFO  tun2proxy] 시험 줄");
+                Func<string, bool> any = k => { lock (r.Log) return r.Log.Any(l => l.Contains(k)); };
+                A.WaitUntil(() => any("시험 줄"), 2000, "다른 줄은 그대로 적음");
+                A.Eq(1, checks, "고리 감지는 목적지가 폰인 줄을 봄");
+                A.True(!any("93.184.216.34") && !any("10.0.0.33"), "목적지·출발이 메모리의 로그에 없음");
+                A.True(!any("Beginning #") && !any("Ending #"), "세션 줄이 없음");
+                A.True(any("#39 TCP * -> * error"), "실패 줄은 가려서 적음");
+                A.True(any("인터페이스에 묶인 연결(고리 아님) — 무시: TCP 192.168.49.1:8282"), "고리로 본 것(폰의 주소)만 적음");
+                var file = File.ReadAllText(r.Paths.LogFile);
+                A.True(!file.Contains("93.184.216.34") && !file.Contains("Beginning #"), "파일에도 없음");
+            });
+
             T("경로 고리의 길 보기(11-28 — 이 PC 의 경로 표·어댑터 목록을 읽기만): 실제 판은 NetState.PhoneRouteBroken 을 쥔다 · 프록시 주소가 IPv4 글자가 아니면 그 까닭 · 루프백으로 가는 길은 그 번호와 '주소 없음'(그 이름을 TUN 으로 주면 TUN) · 갈 길이 없는 주소는 길 없음과 코드 · 테더링 중이면 그대로 · 어댑터 목록 한 번으로 TUN 번호와 손님 주소를 함께", () =>
             {
                 var r = Make("route-default", null);

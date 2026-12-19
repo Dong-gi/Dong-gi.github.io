@@ -141,6 +141,100 @@ object SharedPaths {
         return "$stem (${System.nanoTime()})$ext"
     }
 
+    /**
+     * zip 항목 경로의 성분 하나로 쓸 꼴 — 공유 폴더의 이름은 SAF 가 주는 **표시 이름 그대로**라 다른 앱이 리눅스 규칙으로 지은 이름(역슬래시·`:`·
+     * 제어 글자·방향 제어 글자가 든 것)이 올 수 있다. 그대로 zip 에 담으면 푸는 쪽(특히 윈도)이 `\` 를 경로 구분자로 읽어 다른 폴더에 쓰거나,
+     * 윈도가 못 쓰는 글자에서 풀기가 멈추거나, 방향 제어 글자로 이름이 거꾸로 보인다. 그래서
+     *
+     * - `\ / : * ? " < > |`·제어 글자(U+0000–001F·U+007F–009F)·방향 제어 글자(U+061C·U+200E·200F·U+202A–202E·U+2066–2069)·줄 나눔
+     *   (U+2028·2029)·짝 없는 서로게이트 반쪽은 `_` 로 바꾸고,
+     * - 빈 이름과 점·빈칸만으로 된 이름(`.`·`..`·`...`·`  `)은 그 글자를 모두 `_` 로 바꾸고(빈 이름은 `_`),
+     * - 끝의 점·빈칸은 하나하나 `_` 로 바꾸고(윈도는 풀 때 그것을 떼어 다른 이름과 겹치거나 `a.` 가 `a` 가 된다),
+     * - 윈도 예약 이름(`CON`·`PRN`·`AUX`·`NUL`·`COM0`–`COM9`·`LPT0`–`LPT9`(위 첨자 ¹²³ 꼴도)·`CONIN$`·`CONOUT$` — 대소문자 무시, `AUX.txt`·`nul .tar.gz`
+     *   처럼 첫 점 앞(끝의 빈칸은 떼고)이 그 이름이면)은 앞에 `_` 를 붙인다(윈도는 그 이름의 파일을 만들지 못하거나 장치로 연다).
+     *
+     * 폭 없는 글자(ZWJ 등)는 그대로 둔다 — 이모지 이름을 깨뜨리고 경로를 흔들지 않는다. 다듬은 이름이 같은 폴더 안에서 겹치면 [uniqueZipName].
+     */
+    fun zipEntryName(name: String): String {
+        if (name.isEmpty()) return "_"
+        if (name.all { it == '.' || it == ' ' }) return "_".repeat(name.length)
+        var cleaned = replaceZipUnsafe(name)
+        val keep = cleaned.trimEnd('.', ' ').length
+        if (keep < cleaned.length) cleaned = cleaned.substring(0, keep) + "_".repeat(cleaned.length - keep)
+        return if (isWindowsReservedName(cleaned)) "_$cleaned" else cleaned
+    }
+
+    /** 윈도 예약 이름인가 — 첫 점 앞(끝의 빈칸은 뗀다)을 대소문자 무시로 견준다. */
+    internal fun isWindowsReservedName(name: String): Boolean {
+        val dot = name.indexOf('.')
+        val base = (if (dot < 0) name else name.substring(0, dot)).trimEnd(' ').uppercase(java.util.Locale.ROOT)
+        return base in WINDOWS_RESERVED
+    }
+
+    private val WINDOWS_RESERVED: Set<String> = buildSet {
+        addAll(listOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"))
+        for (d in listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u00B9", "\u00B2", "\u00B3")) {
+            add("COM$d")
+            add("LPT$d")
+        }
+    }
+
+    private fun replaceZipUnsafe(name: String): String {
+        var i = 0
+        var out: StringBuilder? = null
+        while (i < name.length) {
+            val cp = name.codePointAt(i)
+            val n = Character.charCount(cp)
+            if (isZipUnsafeCodePoint(cp)) {
+                if (out == null) out = StringBuilder(name.length).append(name, 0, i)
+                out.append('_')
+            } else {
+                out?.append(name, i, i + n)
+            }
+            i += n
+        }
+        return out?.toString() ?: name
+    }
+
+    private fun isZipUnsafeCodePoint(cp: Int): Boolean = when (cp) {
+        '\\'.code, '/'.code, ':'.code, '*'.code, '?'.code, '"'.code, '<'.code, '>'.code, '|'.code -> true
+        in 0x0000..0x001F, in 0x007F..0x009F -> true
+        0x061C, 0x200E, 0x200F, in 0x202A..0x202E, in 0x2066..0x2069 -> true
+        0x2028, 0x2029 -> true
+        in Char.MIN_SURROGATE.code..Char.MAX_SURROGATE.code -> true
+        else -> false
+    }
+
+    /**
+     * 같은 폴더 안의 zip 항목 이름이 겹치지 않게 한다 — [name]([zipEntryName] 으로 다듬은 것)이 [used] 와 겹치면 `이름 (1).확장자` 꼴로 바꾸고, 고른
+     * 이름을 [used] 에 넣는다. 견주기는 대소문자·유니코드 정규화(NFC)·끝의 점과 공백을 무시한다 — 윈도·macOS 에서 풀면 같은 자리다. 겹친 채
+     * 두면 `ZipOutputStream` 이 같은 항목에서 던져(duplicate entry) 받기가 중간에 끊긴다.
+     *
+     * @param used 이 폴더에서 이미 쓴 이름의 견줌 꼴([zipNameKey]) — 폴더마다 새로 둔다
+     */
+    fun uniqueZipName(name: String, isDirectory: Boolean, used: MutableSet<String>): String {
+        if (used.add(zipNameKey(name))) return name
+        val dot = if (isDirectory) -1 else name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        for (n in 1..MAX_ZIP_NAME_SUFFIX) {
+            val candidate = "$stem ($n)$ext"
+            if (used.add(zipNameKey(candidate))) return candidate
+        }
+        // 한 폴더의 항목 수는 SharedOps 의 상한 안이라 닿지 않는다 — 닿으면 겹치지 않을 때까지 큰 번호로.
+        var n = MAX_ZIP_NAME_SUFFIX.toLong()
+        while (true) {
+            val candidate = "$stem (${++n})$ext"
+            if (used.add(zipNameKey(candidate))) return candidate
+        }
+    }
+
+    /** [uniqueZipName] 의 견줌 꼴 — NFC 로 모으고 소문자로(로케일 무관), 끝의 점·공백을 뗀다. */
+    fun zipNameKey(name: String): String =
+        java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFC).lowercase().trimEnd('.', ' ')
+
+    private const val MAX_ZIP_NAME_SUFFIX = 9999
+
     /** 올리기를 받는 동안의 임시 이름의 끝. */
     const val UPLOAD_TEMP_SUFFIX = ".part"
 

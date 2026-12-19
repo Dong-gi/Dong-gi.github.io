@@ -42,12 +42,34 @@ acl Safe_ports port 591
 acl Safe_ports port 777
 acl CONNECT method CONNECT
 
+# 인증된 손님이라도 프록시를 거쳐 서버와 그 사설망 안쪽에 닿지 못하게 하는 목적지들.
+#   to_localhost — Squid 내장 ACL(127.0.0.0/8·0.0.0.0·::1 등). 서버 자신의 루프백.
+#   to_metadata  — 링크 로컬. 클라우드 메타데이터(169.254.169.254)가 여기 있다.
+#   to_private   — 사설·공유 대역과 IPv6 ULA. 서버 VNIC 의 사설 주소(nginx 의 사설 IP
+#                  허용 목록을 비켜 가는 길), 같은 VCN 의 호스트, ULA 에 둔 메타데이터 주소.
+#   to_self      — 설치할 때 이 서버의 인터페이스에 붙어 있던 주소(hostname -I). 위 대역에
+#                  들지 않는 것(공인 IPv6 등)으로 돌아 들어오는 길. 주소를 알지 못했으면
+#                  setup-squid.sh 가 이 줄과 아래 deny to_self 를 뺀다. 주소가 바뀌면 다시 돌린다.
+acl to_metadata dst 169.254.0.0/16 fe80::/10
+acl to_private dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7
+acl to_self dst @SELF_ADDRS@
+
 http_access deny !Safe_ports
 http_access deny CONNECT !SSL_ports
-http_access allow localhost manager
+# 관리 페이지(cache manager)는 아무에게도 열지 않는다.
+#   이 모드에서는 stunnel 이 넘긴 손님이 모두 127.0.0.1 로 보이므로 'allow localhost manager'
+#   같은 출발지 기준 허용을 두면 모든 손님이 비밀번호 없이 관리 페이지를 본다.
 http_access deny manager
-http_access allow authenticated
-http_access deny all
+# 인증 없는 요청은 여기서 407 로 계정을 묻는다(오픈 프록시 방지).
+http_access deny !authenticated
+http_access deny to_localhost
+http_access deny to_metadata
+http_access deny to_private
+http_access deny to_self
+http_access allow all
+
+# 관리 페이지의 동작도 모두 끈다(위 deny manager 와 겹쳐 지킨다).
+cachemgr_passwd disable all
 
 # -----------------------------------------------------------------------------
 # 프라이버시

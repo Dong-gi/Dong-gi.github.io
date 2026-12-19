@@ -20,8 +20,16 @@
 #
 # 사용법
 #   sudo bash setup-squid.sh --domain proxy.example.com --user myproxyuser \
-#                            [--password '...'] [--port 10443] \
-#                            [--cert-name <lineage>] [--tls auto|native|stunnel]
+#                            [--ask-password | --password-file <파일|-> | --new-password] \
+#                            [--port 10443] [--cert-name <lineage>] [--tls auto|native|stunnel]
+#
+# 비밀번호 — 명령줄 인자로는 받지 않는다(프로세스 목록·셸 기록·sudo 기록에 남는다).
+#   (주지 않음)       계정이 이미 있으면 그 비밀번호를 그대로 두고, 없으면 24자 난수를
+#                     만들어 끝에 한 번만 보인다
+#   --ask-password    터미널에서 두 번 묻는다(화면에 찍히지 않는다)
+#   --password-file   그 파일의 첫 줄('-' 이면 표준 입력의 첫 줄) — 비대화형으로 돌릴 때
+#   --new-password    있는 계정이라도 24자 난수를 새로 만든다
+#   직접 정하는 비밀번호는 16바이트 이상이어야 한다(영숫자면 16자).
 #
 # 주의: OCI 콘솔의 VCN Security List / NSG 인그레스 규칙은 셸에서 열 수 없다.
 #       README.md 의 1단계를 먼저 수행할 것.
@@ -94,6 +102,7 @@ report_unexpected() {
         printf '        141 = SIGPIPE. 파이프 오른쪽이 먼저 끝나 왼쪽이 죽은 경우다.\n' >&2
     fi
     printf '        재현: bash -x %s %s\n' "$0" "$ORIGINAL_ARGS" >&2
+    printf '        (비밀번호를 만지는 함수는 추적을 끄지만, -x 출력을 남과 나누기 전에 훑어볼 것)\n' >&2
 }
 
 ORIGINAL_ARGS="$*"
@@ -109,10 +118,26 @@ PROXY_PASSWORD=""
 PROXY_PORT="10443"
 TLS_MODE="auto"
 GENERATED_PASSWORD=0
+KEEP_PASSWORD=0
+PASSWORD_SOURCE=""      # "" | ask | file | new
+PASSWORD_FILE=""
 
+# 직접 정하는 비밀번호의 최소 길이. 만드는 난수는 24자다.
+readonly MIN_PASSWORD_LENGTH=16
+# htpasswd 가 받는 가장 긴 비밀번호(MAX_STRING_LEN 256 - 1).
+readonly MAX_PASSWORD_LENGTH=255
+
+# 머리 주석의 '사용법' 을 '-E:' 주석 앞까지 보인다. 파이프를 쓰지 않는다(SIGPIPE).
 usage() {
-    sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    awk 'NR == 1 { next } /^# -E:/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
     exit "${1:-0}"
+}
+
+# 비밀번호를 얻는 길을 하나만 고르게 한다.
+set_password_source() {
+    [[ -z "$PASSWORD_SOURCE" || "$PASSWORD_SOURCE" == "$1" ]] \
+        || die "--ask-password·--password-file·--new-password 는 하나만 쓴다"
+    PASSWORD_SOURCE="$1"
 }
 
 parse_args() {
@@ -121,7 +146,13 @@ parse_args() {
             --domain)    DOMAIN="${2:?--domain 값 누락}";           shift 2 ;;
             --cert-name) CERT_NAME="${2:?--cert-name 값 누락}";     shift 2 ;;
             --user)      PROXY_USER="${2:?--user 값 누락}";         shift 2 ;;
-            --password)  PROXY_PASSWORD="${2:?--password 값 누락}"; shift 2 ;;
+            --ask-password)  set_password_source ask;  shift ;;
+            --password-file) set_password_source file
+                             PASSWORD_FILE="${2:?--password-file 값 누락 (파일 경로 또는 -)}"; shift 2 ;;
+            --new-password)  set_password_source new;  shift ;;
+            # 값을 받으면 이미 argv·셸 기록에 남은 뒤다. 쓰지 않고 멈춘다(값을 화면에 다시 찍지 않는다).
+            --password|--password=*)
+                         die "비밀번호를 명령줄 인자로 받지 않는다(프로세스 목록·셸 기록·sudo 기록에 남는다). --ask-password 나 --password-file 을 쓴다. 이미 친 비밀번호는 바꾸는 편이 낫다." ;;
             --port)      PROXY_PORT="${2:?--port 값 누락}";         shift 2 ;;
             --tls)       TLS_MODE="${2:?--tls 값 누락}";            shift 2 ;;
             -h|--help)   usage 0 ;;
@@ -131,6 +162,9 @@ parse_args() {
 
     [[ -n "$DOMAIN" ]]     || die "--domain 은 필수다 (Web 앱이 접속할 호스트명 = 인증서의 이름)"
     [[ -n "$PROXY_USER" ]] || die "--user 는 필수다 (프록시 Basic 인증 계정)"
+    # htpasswd 파일은 '계정:해시' 한 줄이다 — ':' 와 제어 문자는 줄을 깨뜨린다.
+    [[ "$PROXY_USER" != *:* && "$PROXY_USER" != *[[:cntrl:]]* ]] \
+        || die "--user 에 ':' 나 제어 문자를 쓸 수 없다"
 
     # lineage 이름을 따로 주지 않으면 도메인과 같다고 본다 (certbot 기본 동작).
     [[ -n "$CERT_NAME" ]] || CERT_NAME="$DOMAIN"
@@ -148,11 +182,84 @@ parse_args() {
         auto|native|stunnel) ;;
         *) die "--tls 는 auto|native|stunnel 중 하나여야 한다: $TLS_MODE" ;;
     esac
+}
 
-    if [[ -z "$PROXY_PASSWORD" ]]; then
-        PROXY_PASSWORD="$(generate_password 24)"
-        GENERATED_PASSWORD=1
+#=============================================================================
+# 비밀번호 — argv 를 거치지 않는다
+#=============================================================================
+
+# 계정이 이미 비밀번호 파일에 있는가. awk 가 파일을 직접 읽는다(파이프 없음).
+# 계정 이름은 ENVIRON 으로 넘긴다 — awk -v 는 역슬래시 이스케이프를 풀어 'a\\b' 를 다른 이름으로 본다.
+proxy_user_exists() {
+    [[ -f "$SQUID_PASSWD" ]] || return 1
+    PROXY_USER_LOOKUP="$PROXY_USER" \
+        awk -F: '$1 == ENVIRON["PROXY_USER_LOOKUP"] { found = 1 } END { exit !found }' "$SQUID_PASSWD"
+}
+
+# 터미널에서 두 번 묻는다. read 는 셸 내장이라 값이 다른 프로세스의 argv 에 실리지 않는다.
+# 비밀번호를 만지는 함수는 첫 줄에서 xtrace 를 끈다(bash -x 로 재현할 때 값이 찍히지 않게).
+# `local -` 는 함수가 끝날 때 셸 옵션을 되돌린다(bash 4.4+).
+read_password_tty() {
+    local -; set +x
+    [[ -t 0 ]] || die "--ask-password 는 터미널에서만 쓴다. 비대화형이면 --password-file 을 쓴다."
+    local again=""
+    IFS= read -rsp "프록시 비밀번호(${MIN_PASSWORD_LENGTH}바이트 이상): " PROXY_PASSWORD \
+        || die "비밀번호를 읽지 못했다"
+    printf '\n' >&2
+    IFS= read -rsp "한 번 더: " again || die "비밀번호를 읽지 못했다"
+    printf '\n' >&2
+    [[ "$PROXY_PASSWORD" == "$again" ]] || die "두 번 입력한 비밀번호가 다르다"
+}
+
+# 파일(또는 '-' 면 표준 입력)의 첫 줄. 끝의 CR(윈도에서 만든 파일)은 뗀다.
+#
+# @param $1 파일 경로 또는 -
+read_password_file() {
+    local -; set +x
+    local src="$1" line=""
+    if [[ "$src" == "-" ]]; then
+        IFS= read -r line || [[ -n "$line" ]] || die "표준 입력에서 비밀번호를 읽지 못했다"
+    else
+        # 일반 파일이 아니어도(/dev/fd/N 등) 읽을 수 있으면 받는다.
+        [[ -e "$src" ]] || die "비밀번호 파일이 없다: $src"
+        [[ ! -d "$src" ]] || die "비밀번호 파일 자리에 폴더가 있다: $src"
+        [[ -r "$src" ]] || die "비밀번호 파일을 읽을 권한이 없다: $src"
+        IFS= read -r line < "$src" || [[ -n "$line" ]] || die "비밀번호 파일의 첫 줄이 비었다: $src"
     fi
+    PROXY_PASSWORD="${line%$'\r'}"
+}
+
+# 길이는 바이트로 잰다(htpasswd 의 상한이 바이트다). LC_ALL=C 아래의 ${#} 는 바이트 수다.
+check_password_strength() {
+    local -; set +x
+    [[ "$PROXY_PASSWORD" != *[[:cntrl:]]* ]] || die "비밀번호에 제어 문자를 넣을 수 없다"
+    local n
+    n="$(LC_ALL=C; printf '%s' "${#PROXY_PASSWORD}")"
+    (( n >= MIN_PASSWORD_LENGTH )) \
+        || die "비밀번호는 ${MIN_PASSWORD_LENGTH}바이트 이상이어야 한다 (받은 것 ${n}바이트 — 한글 한 글자는 3바이트). 정하기 어렵다면 --new-password 로 24자 난수를 만든다."
+    (( n <= MAX_PASSWORD_LENGTH )) \
+        || die "비밀번호는 ${MAX_PASSWORD_LENGTH}바이트까지다 (받은 것 ${n}바이트)"
+}
+
+resolve_password() {
+    local -; set +x
+    case "$PASSWORD_SOURCE" in
+        ask)  read_password_tty;                  check_password_strength ;;
+        file) read_password_file "$PASSWORD_FILE"; check_password_strength ;;
+        new)
+            PROXY_PASSWORD="$(generate_password 24)"
+            GENERATED_PASSWORD=1
+            ;;
+        "")
+            # 다시 돌릴 때(템플릿만 새로 쓰려고) 폰에 넣어 둔 비밀번호를 몰래 바꾸지 않는다.
+            if proxy_user_exists; then
+                KEEP_PASSWORD=1
+            else
+                PROXY_PASSWORD="$(generate_password 24)"
+                GENERATED_PASSWORD=1
+            fi
+            ;;
+    esac
 }
 
 # 영숫자 난수 비밀번호를 만든다.
@@ -164,6 +271,7 @@ parse_args() {
 #
 # @param $1 길이
 generate_password() {
+    local -; set +x
     local length="$1" pool
     # base64 는 +/= 를 포함하므로 제거한다. 넉넉히 뽑아 잘라 쓴다.
     pool="$(openssl rand -base64 $(( length * 3 )) | tr -dc 'A-Za-z0-9')"
@@ -363,21 +471,46 @@ install_cert_deploy_hook() {
 #=============================================================================
 # 인증 계정
 #=============================================================================
+# 비밀번호는 htpasswd -i(표준 입력)로 넘긴다 — -b 는 비밀번호를 argv 에 싣는다.
+# printf 는 셸 내장이라 그 자체로는 프로세스 목록에 나타나지 않는다. 끝의 줄바꿈은 붙이지 않는다.
 create_proxy_user() {
-    log "프록시 계정 생성: ${PROXY_USER}"
-    if [[ -f "$SQUID_PASSWD" ]]; then
-        htpasswd -b "$SQUID_PASSWD" "$PROXY_USER" "$PROXY_PASSWORD" >/dev/null 2>&1
+    local -; set +x
+    if (( KEEP_PASSWORD )); then
+        ok "계정 ${PROXY_USER} 은 이미 있다 — 비밀번호를 그대로 둔다 (바꾸려면 --ask-password·--password-file·--new-password)"
     else
-        htpasswd -c -b "$SQUID_PASSWD" "$PROXY_USER" "$PROXY_PASSWORD" >/dev/null 2>&1
+        log "프록시 계정 등록: ${PROXY_USER}"
+        local create=() err
+        [[ -f "$SQUID_PASSWD" ]] || create=(-c)
+        # htpasswd 의 오류 글(표준 오류)만 받아 둔다. 비밀번호는 그 글에 실리지 않는다.
+        if ! err="$(printf '%s' "$PROXY_PASSWORD" \
+                | htpasswd ${create[@]+"${create[@]}"} -i "$SQUID_PASSWD" "$PROXY_USER" 2>&1 >/dev/null)"; then
+            die "htpasswd 로 계정을 등록하지 못했다(${SQUID_PASSWD}): ${err:-까닭을 알리지 않았다}"
+        fi
+        ok "계정 등록 완료"
     fi
     chown root:squid "$SQUID_PASSWD"
     chmod 0640 "$SQUID_PASSWD"
-    ok "계정 등록 완료"
 }
 
 #=============================================================================
 # Squid 설정
 #=============================================================================
+# 이 서버의 인터페이스 주소(hostname -I — 루프백·링크 로컬은 빠진다)를 빈칸으로 이어 낸다.
+# IP 꼴이 아닌 것(영역 표시 % 등)은 버린다 — sed 의 바꿀 글과 squid.conf 에 그대로 들어간다.
+local_addresses() {
+    local raw a out=""
+    local -a words=()
+    raw="$(hostname -I 2>/dev/null || true)"
+    read -ra words <<< "$raw" || true
+    for a in "${words[@]}"; do
+        # IPv4(점) 이나 IPv6(콜론) 꼴만 — 글롭이나 16진 낱말이 주소로 들어가지 않게.
+        [[ "$a" =~ ^[0-9A-Fa-f:.]+$ && "$a" =~ [.:] ]] || continue
+        [[ " $out " == *" $a "* ]] && continue
+        out+="${out:+ }${a}"
+    done
+    printf '%s' "$out"
+}
+
 write_squid_conf() {
     log "squid.conf 생성 (${TLS_MODE} 모드)"
 
@@ -404,11 +537,24 @@ write_squid_conf() {
     done
     [[ -n "$ncsa_auth" ]] || die "basic_ncsa_auth 헬퍼를 찾을 수 없다 (squid 패키지 확인)"
 
+    # 서버 자신의 인터페이스 주소 — 손님이 그 주소로 돌아 들어오지 못하게(acl to_self).
+    # 모르면 그 두 줄을 뺀다(빈 dst ACL 을 남기지 않는다).
+    local self_addrs self_sed
+    self_addrs="$(local_addresses)"
+    if [[ -n "$self_addrs" ]]; then
+        self_sed=(-e "s|@SELF_ADDRS@|${self_addrs}|g")
+        ok "자기 주소로 돌아 들어오기 막음: ${self_addrs}"
+    else
+        self_sed=(-e '/@SELF_ADDRS@/d' -e '/^http_access deny to_self$/d')
+        warn "이 서버의 인터페이스 주소를 알지 못해 to_self 를 빼고 쓴다 (사설·루프백·링크 로컬은 그대로 막는다)"
+    fi
+
     sed -e "s|@PORT@|${listen_port}|g" \
         -e "s|@TLS_DIR@|${TLS_DIR}|g" \
         -e "s|@PASSWD_FILE@|${SQUID_PASSWD}|g" \
         -e "s|@NCSA_AUTH@|${ncsa_auth}|g" \
         -e "s|@VISIBLE_HOSTNAME@|proxy|g" \
+        "${self_sed[@]}" \
         "$tmpl" > "$SQUID_CONF"
 
     squid -k parse >/dev/null 2>&1 || {
@@ -541,21 +687,26 @@ verify_nginx_intact() {
     fi
 }
 
+# verify.sh·uninstall.sh 가 root 로 source 한다 — 값은 printf %q 로 셸의 글로 가린다.
 save_state() {
-    cat > "$STATE_FILE" <<EOF
-# setup-squid.sh 가 생성. uninstall.sh / verify.sh 가 참조한다.
-DOMAIN=${DOMAIN}
-CERT_NAME=${CERT_NAME}
-PROXY_PORT=${PROXY_PORT}
-PROXY_USER=${PROXY_USER}
-TLS_MODE=${TLS_MODE}
-SQUID_PLAIN_PORT=${SQUID_PLAIN_PORT}
-INSTALLED_AT=$(date -Iseconds)
-EOF
+    (
+        umask 077
+        {
+            echo "# setup-squid.sh 가 생성. uninstall.sh / verify.sh 가 참조한다."
+            printf 'DOMAIN=%q\n' "$DOMAIN"
+            printf 'CERT_NAME=%q\n' "$CERT_NAME"
+            printf 'PROXY_PORT=%q\n' "$PROXY_PORT"
+            printf 'PROXY_USER=%q\n' "$PROXY_USER"
+            printf 'TLS_MODE=%q\n' "$TLS_MODE"
+            printf 'SQUID_PLAIN_PORT=%q\n' "$SQUID_PLAIN_PORT"
+            printf 'INSTALLED_AT=%q\n' "$(date -Iseconds)"
+        } > "$STATE_FILE"
+    )
     chmod 0600 "$STATE_FILE"
 }
 
 print_summary() {
+    local -; set +x
     cat <<EOF
 
 ${C_OK}================ 구성 완료 ================${C_OFF}
@@ -571,6 +722,8 @@ EOF
   비밀번호      : ${PROXY_PASSWORD}
                   ${C_WARN}↑ 지금 저장하라. 다시 표시되지 않는다.${C_OFF}
 EOF
+    elif [[ "$KEEP_PASSWORD" -eq 1 ]]; then
+        echo "  비밀번호      : (전과 같다 — 바꾸지 않았다)"
     else
         echo "  비밀번호      : (입력한 값)"
     fi
@@ -578,7 +731,7 @@ EOF
 
   Web 앱의 설정 › 프록시에 위 값을 넣는다(앱은 이 포트에 TLS 로 붙는다).
 
-  자체 점검:  sudo bash ${SCRIPT_DIR}/verify.sh --password '...'
+  자체 점검:  sudo bash ${SCRIPT_DIR}/verify.sh --ask-password
   제거:       sudo bash ${SCRIPT_DIR}/uninstall.sh
 
 EOF
@@ -588,6 +741,8 @@ EOF
 main() {
     parse_args "$@"
     require_root
+    # 오래 걸리는 설치 전에 묻는다.
+    resolve_password
     require_oracle_linux8
     check_port_available
     verify_existing_certificate

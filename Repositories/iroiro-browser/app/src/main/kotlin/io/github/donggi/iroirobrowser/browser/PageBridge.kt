@@ -109,11 +109,21 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
     }
 
     /** 쪽의 blob 하나를 넘겨주겠다는 답. */
-    class BlobOffer internal constructor(val id: Int, val url: String, val size: Long, val type: String, val name: String, internal val frame: String)
+    class BlobOffer internal constructor(
+        val id: Int,
+        val url: String,
+        val size: Long,
+        val type: String,
+        val name: String,
+        internal val frame: String,
+        internal val origin: String,
+    )
 
-    private class Frame(val id: String, val top: Boolean, val proxy: JavaScriptReplyProxy)
+    /** 틀 하나 — [origin] 은 그 틀이 인사한 출처([originKey] — 불투명한 출처면 null). WebView 가 알려 준 것이라 쪽이 꾸밀 수 없다. */
+    private class Frame(val id: String, val top: Boolean, val proxy: JavaScriptReplyProxy, val origin: String?)
 
-    private class BlobRequest(val id: Int, val done: (BlobOffer?) -> Unit, var waiting: Int) {
+    /** blob 하나를 물은 것 — [origin] 은 그 blob 주소에 박힌 출처다. 그 출처의 틀에만 묻고 그 출처의 답만 받는다. */
+    private class BlobRequest(val id: Int, val done: (BlobOffer?) -> Unit, var waiting: Int, val origin: String) {
         var answered = false
     }
 
@@ -156,7 +166,12 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
     private val ytFrames = LinkedHashMap<String, JavaScriptReplyProxy>()
     private var blobHook: ScriptHandler? = null
     private var blobToken: String? = null
+
+    /** blob 갈고리를 건 쪽의 호스트 — 주 문서가 이 호스트를 떠나면 걷는다([onMainFrame]). */
     private var blobHost: String? = null
+
+    /** blob 갈고리를 건 출처(넘겨받지 못한 blob 주소에 박힌 것) — 갈고리와 그 통로는 이 출처의 틀에만. */
+    private var blobOrigin: String? = null
     private var pick: Pick? = null
 
     var capture: CaptureSession? = null
@@ -230,19 +245,19 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
         forgetPlaying()
         ytFrames.clear()
         captureToken?.let { if (!hookSuspended) hook = addHook(view, BridgeScripts.MSE_HOOK, it) }
-        blobToken?.let { blobHook = addHook(view, BridgeScripts.BLOB_HOOK, it) }
+        blobToken?.let { token -> blobOrigin?.let { blobHook = addHook(view, BridgeScripts.BLOB_HOOK, token, setOf(it)) } }
     }
 
     /** 쪽의 세계에 문서 시작 갈고리를 건다(다음 탐색부터) — 통로는 [isSupported] 일 때만 걸리므로 그 기능도 있다. */
     @SuppressLint("RequiresFeature")
-    private fun addHook(view: WebView, script: String, token: String): ScriptHandler? =
-        runCatching { WebViewCompat.addDocumentStartJavaScript(view, script.replace(BridgeScripts.TOKEN_PLACEHOLDER, token), setOf("*")) }.getOrNull()
+    private fun addHook(view: WebView, script: String, token: String, rules: Set<String> = setOf("*")): ScriptHandler? =
+        runCatching { WebViewCompat.addDocumentStartJavaScript(view, script.replace(BridgeScripts.TOKEN_PLACEHOLDER, token), rules) }.getOrNull()
 
     // ── 받기 ──────────────────────────────────────────────────────────────────────────────────────────────
 
     private fun onMessage(message: WebMessageCompat, origin: Uri, isMainFrame: Boolean, proxy: JavaScriptReplyProxy) {
         if (message.type == WebMessageCompat.TYPE_ARRAY_BUFFER) {
-            onBinary(message.arrayBuffer)
+            onBinary(message.arrayBuffer, originKey(origin.scheme, origin.host, origin.port))
             return
         }
         val o = try {
@@ -256,10 +271,10 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
         frames.remove(frame)?.let { frames[frame] = it }
         when (o.optString("op")) {
             "hello" -> onHello(frame, o.optBoolean("top") && isMainFrame, origin, proxy)
-            "blob-start" -> onBlobStart(o, frame)
-            "blob-none" -> onBlobNone(o.optInt("id"))
-            "blob-end" -> transfers.remove(o.optInt("id"))?.pushed?.finish()
-            "blob-error" -> transfers.remove(o.optInt("id"))?.pushed?.fail(o.optString("why"))
+            "blob-start" -> onBlobStart(o, frame, originKey(origin.scheme, origin.host, origin.port))
+            "blob-none" -> onBlobNone(o.optInt("id"), originKey(origin.scheme, origin.host, origin.port))
+            "blob-end" -> takeTransfer(o.optInt("id"), frame)?.pushed?.finish()
+            "blob-error" -> takeTransfer(o.optInt("id"), frame)?.pushed?.fail(o.optString("why"))
             "rec-cand" -> probe?.takeIf { it.id == o.optInt("id") }?.answers?.add(frame to o)
             "rec-started" -> onRecordingStarted(o, frame)
             "rec-state" -> recording?.takeIf { it.id == o.optInt("id") }?.let {
@@ -295,13 +310,13 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
         }
     }
 
-    private fun onBinary(bytes: ByteArray) {
+    private fun onBinary(bytes: ByteArray, origin: String?) {
         if (bytes.size < 5) return
         val head = ByteBuffer.wrap(bytes)
         val kind = head.get(0).toInt()
         val id = head.getInt(1)
         when (kind) {
-            KIND_BLOB -> onBlobChunk(id, bytes)
+            KIND_BLOB -> onBlobChunk(id, bytes, origin)
             KIND_RECORDING -> if (recording?.takeIf { it.id == id }?.append(bytes, 5) == true) overflowed()
             KIND_CAPTURE -> if (bytes.size >= 13) {
                 if (++captureChunks <= 3) events.trace("capture data sb=$id bytes=${bytes.size - 13} session=${capture != null}")
@@ -343,11 +358,13 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
                 endCapture()?.let { events.onCaptureEnded(tab, it, ask = true) }
             }
         }
-        frames[frame] = Frame(frame, top, proxy)
+        val frameOrigin = originKey(origin.scheme, origin.host, origin.port)
+        frames[frame] = Frame(frame, top, proxy, frameOrigin)
         trimFrames()
         events.trace("bridge hello top=$top frames=${frames.size}")
         captureToken?.takeIf { topSite == captureSite }?.let { post(proxy, JSONObject().put("op", "cap-arm").put("token", it)) }
-        blobToken?.let { post(proxy, JSONObject().put("op", "blob-arm").put("token", it)) }
+        // blob 갈고리의 통로는 그 갈고리를 건 출처의 틀에만 — 다른 출처의 틀(광고·퍼가기)이 쪽의 세계 갈고리와 이어지지 않게.
+        blobToken?.takeIf { frameOrigin != null && frameOrigin == blobOrigin }?.let { post(proxy, JSONObject().put("op", "blob-arm").put("token", it)) }
     }
 
     /**
@@ -376,17 +393,24 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
 
     // ── blob ─────────────────────────────────────────────────────────────────────────────────────────────
 
-    /** 이 탭의 틀들에 [url] 의 blob 을 묻는다 — 가진 틀의 답(크기·형식·이름) 또는 null(아무도 없다·시간 넘김). 메인 스레드. */
+    /**
+     * 이 탭의 틀들에 [url] 의 blob 을 묻는다 — 가진 틀의 답(크기·형식·이름) 또는 null(아무도 없다·시간 넘김). **그 blob 주소에 박힌 출처와 같은
+     * 출처의 틀에만** 묻는다([blobFrames]) — blob 주소는 그것을 만든 출처의 것이고, 다른 출처의 틀이 제 Blob 으로 답해 남의 내려받기를
+     * 바꿔치지 못하게(쪽의 세계 갈고리는 쪽이 건드릴 수 있다). 메인 스레드.
+     */
     fun findBlob(url: String, done: (BlobOffer?) -> Unit) {
-        if (frames.isEmpty()) {
+        val origin = blobOrigin(url)
+        val asked = if (origin == null) emptyList() else blobFrames(frames.values.map { it.id to it.origin }, url).mapNotNull { frames[it] }
+        if (origin == null || asked.isEmpty()) {
+            events.trace("blob frames none")
             done(null)
             return
         }
         val id = nextId++
-        val req = BlobRequest(id, done, frames.size)
+        val req = BlobRequest(id, done, asked.size, origin)
         blobRequests[id] = req
         val ask = JSONObject().put("op", "blob").put("id", id).put("url", url)
-        frames.values.forEach { post(it.proxy, ask) }
+        asked.forEach { post(it.proxy, ask) }
         main.postDelayed({
             if (blobRequests.remove(id) != null && !req.answered) {
                 req.answered = true
@@ -395,20 +419,23 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
         }, BLOB_ANSWER_MS)
     }
 
-    private fun onBlobStart(o: JSONObject, frame: String) {
+    /** 틀이 그 blob 을 가졌다고 답했다 — 물은 출처([BlobRequest.origin])의 틀이 보낸 답만 받는다(WebView 가 알려 준 출처로 다시 본다). */
+    private fun onBlobStart(o: JSONObject, frame: String, origin: String?) {
         val id = o.optInt("id")
         val req = blobRequests[id]
-        if (req == null || req.answered) {
+        if (req == null || req.answered || origin == null || origin != req.origin) {
+            if (req != null && origin != req.origin) events.trace("blob answer from other origin")
             post(frame, JSONObject().put("op", "stop").put("id", id))
             return
         }
         req.answered = true
         blobRequests.remove(id)
-        req.done(BlobOffer(id, "", o.optLong("size", -1), o.optString("type"), o.optString("name"), frame))
+        req.done(BlobOffer(id, "", o.optLong("size", -1), o.optString("type"), o.optString("name"), frame, origin))
     }
 
-    private fun onBlobNone(id: Int) {
+    private fun onBlobNone(id: Int, origin: String?) {
         val req = blobRequests[id] ?: return
+        if (origin != req.origin) return
         if (--req.waiting <= 0 && !req.answered) {
             req.answered = true
             blobRequests.remove(id)
@@ -428,8 +455,17 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
         post(offer.frame, JSONObject().put("op", "stop").put("id", offer.id))
     }
 
-    private fun onBlobChunk(id: Int, bytes: ByteArray) {
+    /** 넘겨받는 blob 을 마친 알림 — 그 blob 을 넘기던 틀의 것만. */
+    private fun takeTransfer(id: Int, frame: String): Transfer? {
+        val t = transfers[id] ?: return null
+        if (t.offer.frame != frame) return null
+        return transfers.remove(id)
+    }
+
+    private fun onBlobChunk(id: Int, bytes: ByteArray, origin: String?) {
         val t = transfers[id] ?: return
+        // 덩이는 그 blob 을 내준 출처의 것만 — 다른 틀이 번호를 맞혀 남의 파일에 덩이를 끼워 넣지 못하게.
+        if (origin != t.offer.origin) return
         t.lastChunk = System.currentTimeMillis()
         if (t.pushed.cancelled) {
             transfers.remove(id)
@@ -855,17 +891,22 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
     }
 
     /**
-     * blob 갈고리를 건다 — 넘겨받지 못한 쪽에서 사용자가 고를 때만, 이 탭에(다음 탐색부터 — 부르는 쪽이 쪽을 다시 연다). 그 사이트를 떠나면 걷는다
-     * ([onMainFrame]).
+     * blob 갈고리를 건다 — 넘겨받지 못한 쪽에서 사용자가 고를 때만, 이 탭에(다음 탐색부터 — 부르는 쪽이 쪽을 다시 연다). 갈고리는 **넘겨받지 못한
+     * blob 주소 [blobUrl] 에 박힌 출처의 틀에만** 걸고(문서 시작 스크립트의 출처 규칙), 주 문서가 [host] 를 떠나면 걷는다([onMainFrame]).
+     * 걸지 못하면(출처를 읽지 못함·규칙을 받지 않음) false.
      */
-    fun armBlob(view: WebView, host: String) {
-        if (!isSupported()) return
+    fun armBlob(view: WebView, host: String, blobUrl: String): Boolean {
+        if (!isSupported()) return false
         disarmBlob()
+        val origin = blobOrigin(blobUrl) ?: return false
         val token = randomName("b")
-        blobHook = addHook(view, BridgeScripts.BLOB_HOOK, token)
+        val handler = addHook(view, BridgeScripts.BLOB_HOOK, token, setOf(origin)) ?: return false
+        blobHook = handler
         blobToken = token
         blobHost = host
-        events.trace("blob armed $host")
+        blobOrigin = origin
+        events.trace("blob armed $host $origin")
+        return true
     }
 
     private fun disarmBlob() {
@@ -873,6 +914,7 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
         blobHook = null
         blobToken = null
         blobHost = null
+        blobOrigin = null
     }
 
     /** 주 문서가 바뀐다 — blob 갈고리를 건 사이트를 떠났으면 걷는다. */
@@ -1046,6 +1088,67 @@ class PageBridge(private val context: Context, private val tab: Tab, private val
             val b = ByteArray(9)
             SecureRandom().nextBytes(b)
             return prefix + b.joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * 출처의 글 — `스킴://호스트[:포트]`(소문자, 스킴의 기본 포트(http 80·https 443)는 뺀다, IPv6 은 괄호로). 스킴이나 호스트가 없으면(불투명한
+         * 출처 — 샌드박스 틀·`data:`) null — 어느 것과도 같지 않다.
+         */
+        internal fun originKey(scheme: String?, host: String?, port: Int): String? {
+            val s = scheme?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+            val bare = host?.lowercase(Locale.ROOT)?.removePrefix("[")?.removeSuffix("]")?.takeIf { it.isNotEmpty() } ?: return null
+            if (bare.any { it <= ' ' || it == '/' || it == '@' || it == '\\' || it == '[' || it == ']' }) return null
+            val h = if (':' in bare) "[$bare]" else bare
+            val default = (s == "http" && port == 80) || (s == "https" && port == 443)
+            return if (port <= 0 || default) "$s://$h" else "$s://$h:$port"
+        }
+
+        /**
+         * `blob:` 주소에 박힌 출처 — `blob:https://a.example/…` → `https://a.example`([originKey] 와 같은 꼴). blob 주소는 그것을 만든 문서의 출처를
+         * 담는다. 불투명한 출처(`blob:null/…`)·사용자 정보·역슬래시·포트가 수가 아닌 것은 null.
+         */
+        internal fun blobOrigin(url: String): String? {
+            if (!url.regionMatches(0, "blob:", 0, 5, ignoreCase = true)) return null
+            val inner = url.substring(5)
+            val sep = inner.indexOf("://")
+            if (sep <= 0) return null
+            val scheme = inner.substring(0, sep)
+            if (!scheme[0].isLetter() || !scheme.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '+' || it == '-' || it == '.' }) return null
+            val rest = inner.substring(sep + 3)
+            val end = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
+            val authority = rest.substring(0, end)
+            if (authority.isEmpty() || authority.any { it <= ' ' || it == '@' || it == '\\' || it == '%' }) return null
+            val host: String
+            val portText: String
+            if (authority.startsWith("[")) {
+                val close = authority.indexOf(']')
+                if (close < 0) return null
+                host = authority.substring(0, close + 1)
+                portText = authority.substring(close + 1)
+            } else {
+                val colon = authority.indexOf(':')
+                host = if (colon < 0) authority else authority.substring(0, colon)
+                portText = if (colon < 0) "" else authority.substring(colon)
+            }
+            val port = when {
+                portText.isEmpty() -> -1
+                portText.length in 2..6 && portText[0] == ':' && portText.substring(1).all { it in '0'..'9' } ->
+                    portText.substring(1).toInt().takeIf { it in 1..65535 } ?: return null
+                else -> return null
+            }
+            return originKey(scheme, host, port)
+        }
+
+        /** `blob:` 주소를 만든 출처의 호스트(포트 없이 — 창에 보일 것). 읽지 못하면 빈 글. */
+        fun blobOriginHost(url: String): String {
+            val authority = blobOrigin(url)?.substringAfter("://") ?: return ""
+            return if (authority.startsWith("[")) authority.substringBefore(']') + "]" else authority.substringBefore(':')
+        }
+
+        /** blob 을 물을 틀 — [frames](틀 id, 그 출처)에서 출처가 [blobUrl] 에 박힌 출처와 같은 것만(차례 그대로). */
+        internal fun blobFrames(frames: List<Pair<String, String?>>, blobUrl: String): List<String> {
+            val origin = blobOrigin(blobUrl) ?: return emptyList()
+            return frames.filter { it.second == origin }.map { it.first }
         }
 
         /** 사이트 — 등록 도메인 어림(`m.example.com` 과 `www.example.com` 은 같은 사이트). */

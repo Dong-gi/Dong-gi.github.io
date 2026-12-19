@@ -226,6 +226,39 @@ class HttpProxyServerTest {
     }
 
     @Test
+    fun 머리_전체의_바이트가_상한을_넘으면_431() {
+        // 줄마다·줄 수로는 상한 안이지만(줄은 상한보다 짧고 몇 줄뿐이다) 요청 줄부터 더한 총량이 상한을 넘는다. `:` 없는 줄도 센다.
+        val origin = closer.keep(OriginServer())
+        val p = proxy()
+        val requestLine = "GET http://127.0.0.1:${origin.port}/ HTTP/1.1"
+        fun request(total: Int, colon: Boolean): ByteArray = ascii(
+            buildString {
+                append(requestLine).append("\r\n")
+                var left = total - requestLine.length
+                var n = 0
+                while (left > 0) {
+                    val prefix = if (colon) "X-${n++}: " else "no-colon-${n++} "
+                    // 줄 상한보다 짧게 끊되, 남은 것이 머리말보다 짧은 끝줄이 되지 않게 그때는 조금 덜 담는다.
+                    var size = minOf(left, HttpProxyServer.MAX_HEADER_LINE_BYTES - 1)
+                    if (left - size in 1..64) size -= 128
+                    check(size in prefix.length + 1 until HttpProxyServer.MAX_HEADER_LINE_BYTES) { size }
+                    append(prefix).append("a".repeat(size - prefix.length)).append("\r\n")
+                    left -= size
+                }
+                append("\r\n")
+            },
+        )
+        val limit = HttpProxyServer.MAX_HEADER_TOTAL_BYTES
+        assertTrue(limit / (HttpProxyServer.MAX_HEADER_LINE_BYTES - 1) + 1 < HttpProxyServer.MAX_HEADER_COUNT, "줄 수 상한에 먼저 걸리지 않는다")
+        assertEquals(431, rawHttp(p.actualPort, request(limit + 1, colon = true)).status)
+        assertEquals(431, rawHttp(p.actualPort, request(limit + 1, colon = false)).status)
+        assertTrue(origin.heads.isEmpty())
+        // 상한까지는 받는다.
+        assertEquals(200, rawHttp(p.actualPort, request(limit, colon = true)).status)
+        assertEquals(1, origin.heads.size)
+    }
+
+    @Test
     fun 콜론_없는_머리_줄도_센다() {
         // `:` 없는 줄(걷어 버린다)도 센다 — 끝없이 이어지면 걸린다.
         val origin = closer.keep(OriginServer())

@@ -11,6 +11,76 @@ using System.Runtime.InteropServices;
 namespace WebTether
 {
     /// <summary>
+    /// tun2proxy 의 출력 가운데 무엇을 로그(파일·메모리의 3,000줄)에 남길지 — **목적지를 남기지 않는다**(폰 쪽 테더의 규칙과 같게).
+    /// 0.8.7 은 세션마다 info 로 'Beginning #n TCP|UDP 출발 -> 목적지' 와 'Ending #n … with …' 을 적는다(사용자 기기의 로그). 세션이
+    /// 실패한 줄에도 같은 SessionInfo 꼴이 실린다고 보았다(소스를 기억으로 — 0.8.7 에서 확인하지 못했다). 연결마다 생기므로 남기면 PC 가 간 곳이 모두
+    /// %ProgramData% 의 파일에 쌓인다 — 경로 고리 감지(LoopGuard)를 위해 수준을 info 밑으로 내리지 못하게 했으므로 더 그렇다.
+    /// 그래서 'Beginning #'·'Ending #' 줄은 버리고(감지는 같은 줄을 따로 본다 — Controller 의 출력 듣개), 그 밖의 줄에 든 세션 꼴은
+    /// 출발·목적지를 가린다. 줄 꼴이 바뀌어도 새지 않게 머리(env_logger)를 따지지 않고 꼴만 찾는다. 고리로 판정한 것만 Controller 가
+    /// 따로 적는다(그 목적지는 폰의 주소다). debug·trace 수준의 다른 줄(DNS 등)에 든 이름·주소는 가리지 않는다.
+    /// </summary>
+    public static class SessionLines
+    {
+        /// <summary>로그에 쓸 글 — 버릴 줄이면 null.</summary>
+        public static string ForLog(string line)
+        {
+            if (line == null) return null;
+            if (IsSessionEdge(line)) return null;
+            return Mask(line);
+        }
+
+        /// <summary>'Beginning #숫자'·'Ending #숫자' 가 든 줄.</summary>
+        static bool IsSessionEdge(string line)
+        {
+            return HasMarker(line, "Beginning #") || HasMarker(line, "Ending #");
+        }
+
+        static bool HasMarker(string line, string marker)
+        {
+            int from = 0;
+            while (true)
+            {
+                int i = line.IndexOf(marker, from, StringComparison.Ordinal);
+                if (i < 0) return false;
+                int d = i + marker.Length;
+                if (d < line.Length && line[d] >= '0' && line[d] <= '9') return true;
+                from = i + 1;
+            }
+        }
+
+        /// <summary>'#숫자 TCP|UDP 출발 -> 목적지' 의 출발·목적지를 '*' 로. 세션 꼴이 없으면 그대로.</summary>
+        static string Mask(string line)
+        {
+            System.Text.StringBuilder sb = null;
+            int copied = 0, from = 0;
+            while (true)
+            {
+                int h = line.IndexOf('#', from);
+                if (h < 0) break;
+                from = h + 1;
+                int p = h + 1;
+                while (p < line.Length && line[p] >= '0' && line[p] <= '9') p++;
+                if (p == h + 1) continue;
+                string rest = line.Substring(p);
+                if (!rest.StartsWith(" TCP ", StringComparison.Ordinal) && !rest.StartsWith(" UDP ", StringComparison.Ordinal)) continue;
+                int srcStart = p + 5;
+                int srcEnd = line.IndexOf(' ', srcStart);
+                if (srcEnd <= srcStart || string.CompareOrdinal(line, srcEnd, " -> ", 0, 4) != 0) continue;
+                int dstStart = srcEnd + 4;
+                int dstEnd = line.IndexOf(' ', dstStart);
+                if (dstEnd < 0) dstEnd = line.Length;
+                if (dstEnd == dstStart) continue;
+                if (sb == null) sb = new System.Text.StringBuilder(line.Length);
+                sb.Append(line, copied, srcStart - copied).Append("* -> *");
+                copied = dstEnd;
+                from = dstEnd;
+            }
+            if (sb == null) return line;
+            return sb.Append(line, copied, line.Length - copied).ToString();
+        }
+    }
+
+    /// <summary>
     /// tun2proxy 의 'Beginning' 줄에서 목적지가 프록시(폰) 주소인 세션을 찾는다. 줄 꼴은 0.8.7 의 것 그대로만 받는다 —
     /// env_logger 0.11 의 기본 머리 '[<UTC 초까지> INFO  tun2proxy] '(때·5칸으로 채운 수준·대상, 대상은 lib.rs 의 모듈 경로) 바로 뒤에
     /// 'Beginning #<번호> <TCP|UDP> <출발> -> <목적지>'(lib.rs 의 log::info!("Beginning {session_info}"), SessionInfo 의 꼴 '#{id} {protocol} {src} -> {dst}')

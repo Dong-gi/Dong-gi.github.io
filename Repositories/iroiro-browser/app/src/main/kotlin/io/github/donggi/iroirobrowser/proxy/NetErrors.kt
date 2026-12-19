@@ -28,6 +28,7 @@ object NetErrors {
             e is HttpFetcher.NoRoute -> PROXY_NOT_READY
             e is HttpFetcher.UnsupportedScheme -> "http·https 가 아닌 주소입니다"
             e is HttpFetcher.UnsafeUrl -> "받지 않는 꼴의 주소입니다(사용자 정보·역슬래시가 든 주소)"
+            e is HttpFetcher.InsecureHop -> "https 가 아닌 곳으로 넘겨줘 받지 않았습니다"
             e is HttpFetcher.TooManyRedirects -> "넘겨주기가 너무 많습니다"
             e is Streams.TooLarge -> "받은 것이 너무 큽니다"
             e is InterruptedIOException -> TIMED_OUT

@@ -227,7 +227,8 @@ class AdBlockActivity : Activity() {
             .setView(box)
             .setPositiveButton(R.string.adblock_add) { _, _ ->
                 val u = url.text.toString().trim()
-                if (!u.startsWith("https://") && !u.startsWith("http://")) {
+                // https 만 — 목록은 모든 쪽에 걸리는 규칙이라 평문으로 받으면 중간에서 바꿔 칠 수 있다(AdBlockService.isListUrl).
+                if (!AdBlockService.isListUrl(u)) {
                     Toast.makeText(this, R.string.adblock_bad_url, Toast.LENGTH_SHORT).show()
                 } else if (service.addList(u, title.text.toString().trim().ifEmpty { u.substringAfter("://").substringBefore('/') }) == null) {
                     Toast.makeText(this, R.string.adblock_duplicate, Toast.LENGTH_SHORT).show()

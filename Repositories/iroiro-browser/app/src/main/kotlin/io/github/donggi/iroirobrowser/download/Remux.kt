@@ -48,6 +48,11 @@ import java.nio.ByteBuffer
  *
  * 담는 그릇은 코덱이 정한다 — 모두 WebM 의 것(VP8·VP9·Opus·Vorbis)이면 WebM, 모두 MP4 의 것(H.264·H.265·MPEG-4·AV1·AAC)이면 MP4,
  * 그 밖은 [Unsupported](부르는 쪽이 따로 된 파일로 남긴다). DRM 으로 잠긴 것은 [Encrypted].
+ *
+ * 읽는 것은 쪽이 지은 바이트일 수 있다(가로채기) — 그래서 묶는다([RemuxLimits]): 표본 하나가 [RemuxLimits.MAX_SAMPLE_BYTES] 를 넘으면 [Unsupported]
+ * (따로 된 파일로 남는다 — 메모리에 끝없이 키우지 않는다), 덩이 하나에서 추출기의 되감기(`RESULT_SEEK`)는 [RemuxLimits.seeksAllowed] 까지(넘으면
+ * 같은 자리를 맴도는 것으로 보고 [Unsupported]), 미리 읽는 표본은 수와 바이트 둘 다. 덩이를 첫 시각 차례로 놓는 일([Source.sortByFirstTime])도
+ * 이 [cancelled] 를 따른다.
  */
 @OptIn(UnstableApi::class)
 class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { false }) : Closeable {
@@ -57,8 +62,17 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
     /** 읽을 덩이 — [file] 의 [start] 부터 [length] 바이트. [offsetUs] 를 표본 시각에 더한다(묶음 AAC 의 ID3 시각·MSE 의 timestampOffset). */
     class Run(val file: File, val container: Container, val start: Long = 0, val length: Long = file.length() - start, val offsetUs: Long = 0)
 
-    /** 한 줄기 — 차례로 읽을 덩이들에서 [type](`C.TRACK_TYPE_VIDEO`·`AUDIO`)의 트랙 하나를 뽑는다. [skip] 은 담지 않을 표본 시각(가로채기의 겹침). */
-    class Source(val runs: List<Run>, val type: Int, val skip: (runIndex: Int, timeUs: Long) -> Boolean = { _, _ -> false })
+    /**
+     * 한 줄기 — 차례로 읽을 덩이들에서 [type](`C.TRACK_TYPE_VIDEO`·`AUDIO`)의 트랙 하나를 뽑는다. [skip] 은 담지 않을 표본 시각(가로채기의 겹침 —
+     * `runIndex` 는 읽는 차례의 번호). [sortByFirstTime] 이면 읽기 전에 덩이마다 첫 표본 시각([firstTimeUs])을 읽어 그 차례로 놓고 읽지 못하는
+     * 덩이는 뺀다(가로채기 — 덩이가 쌓인 차례는 되감기 때문에 시각 차례가 아니다). 그 일은 [Remux] 의 취소를 따른다.
+     */
+    class Source(
+        val runs: List<Run>,
+        val type: Int,
+        val skip: (runIndex: Int, timeUs: Long) -> Boolean = { _, _ -> false },
+        val sortByFirstTime: Boolean = false,
+    )
 
     /** 무엇으로 담을지 — 이것으로 '내려받기' 의 이름·형식을 정한 뒤 [writeTo]. */
     class Plan(val muxerFormat: Int, val extension: String, val mimeType: String, val video: Format?, val audio: Format?)
@@ -67,6 +81,9 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
     class Encrypted : Failure("DRM 으로 잠긴 미디어라 담지 않습니다")
     class Unsupported(message: String) : Failure(message)
     class Cancelled : IOException("cancelled")
+
+    /** 표본 하나가 [RemuxLimits.MAX_SAMPLE_BYTES] 를 넘는다. 추출기 안에서 던지므로 런타임 예외다 — [Reader] 가 [Unsupported] 로 바꾼다. */
+    private class SampleTooLarge : RuntimeException()
 
     private class Sample(val data: ByteArray, val timeUs: Long, val flags: Int)
 
@@ -138,7 +155,7 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
                     }
                 }
                 val reader = pick ?: break
-                val s = reader.queue.removeFirst()
+                val s = reader.take()
                 val t = (s.timeUs - reader.baseUs).coerceAtLeast(0)
                 info.set(0, s.data.size, t, if (s.flags and C.BUFFER_FLAG_KEY_FRAME != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
                 try {
@@ -175,6 +192,9 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
         val type = source.type
         var format: Format? = null
         val queue = ArrayDeque<Sample>()
+
+        /** [queue] 에 든 표본의 바이트 — 미리 읽기를 묶는다. */
+        private var queuedBytes = 0L
         var firstTimeUs = Long.MAX_VALUE
         var baseUs = 0L
         var muxTrack = -1
@@ -184,6 +204,12 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
         var noTrack = false
 
         private var runIndex = -1
+
+        /** 읽을 덩이들 — 처음 열 때 정한다([Source.sortByFirstTime]). */
+        private var runs: List<Run>? = null
+
+        /** 이 덩이에서 추출기가 되감은 횟수. */
+        private var seeks = 0
         private var range: FileRange? = null
         private var extractor: Extractor? = null
         private var input: DefaultExtractorInput? = null
@@ -197,11 +223,21 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
         fun prime() {
             if (primed) return
             primed = true
-            while (queue.size < PRIME_SAMPLES && !encrypted && !noTrack && readSome()) {
+            while (queue.size < PRIME_SAMPLES && queuedBytes < RemuxLimits.PRIME_BYTES && !encrypted && !noTrack && readSome()) {
                 // 읽는 일이 조건 안에 있다.
             }
             firstTimeUs = queue.minOfOrNull { it.timeUs } ?: Long.MAX_VALUE
         }
+
+        /** 큐의 첫 표본을 꺼낸다. */
+        fun take(): Sample {
+            val s = queue.removeFirst()
+            queuedBytes -= s.data.size
+            return s
+        }
+
+        /** 지금 읽는 덩이의 그릇(실패 글에). */
+        private fun containerName(): String = runs?.getOrNull(runIndex)?.container?.toString().orEmpty()
 
         /** 큐에 표본이 있게 한다 — 없고 더 읽을 것도 없으면 false. */
         fun fill(): Boolean {
@@ -221,25 +257,33 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
             } catch (e: EOFException) {
                 // 끝이 잘린 덩이(가로채기를 멈춘 자리·끊긴 조각) — 거기까지만 쓴다.
                 Extractor.RESULT_END_OF_INPUT
+            } catch (e: SampleTooLarge) {
+                throw Unsupported("표본 하나가 너무 큽니다(${RemuxLimits.MAX_SAMPLE_BYTES / (1024 * 1024)} MB 넘음)")
             } catch (e: androidx.media3.common.ParserException) {
-                throw Unsupported("그릇을 읽지 못했습니다(${source.runs[runIndex].container})")
+                throw Unsupported("그릇을 읽지 못했습니다(${containerName()})")
             } catch (e: RuntimeException) {
                 // 추출기가 깨진 입력에 던지는 런타임 예외 — 위와 같은 실패로(받은 것을 따로 된 파일로 남기는 길을 타게).
-                throw Unsupported("그릇을 읽지 못했습니다(${source.runs[runIndex].container})")
+                throw Unsupported("그릇을 읽지 못했습니다(${containerName()})")
             }
             when (result) {
                 Extractor.RESULT_END_OF_INPUT -> {
                     closeRun()
                     return openNext()
                 }
-                Extractor.RESULT_SEEK -> input = DefaultExtractorInput(range!!.readerAt(holder.position), holder.position, range!!.length)
+                Extractor.RESULT_SEEK -> {
+                    // 같은 자리를 맴도는 추출기(쪽이 지은 머리가 엉뚱한 자리를 가리킨다)가 끝나지 않게 — 덩이마다 횟수를 묶는다.
+                    if (!RemuxLimits.seeksAllowed(++seeks, range!!.length)) throw Unsupported("그릇을 읽지 못했습니다(${containerName()} — 되감기가 너무 많습니다)")
+                    input = DefaultExtractorInput(range!!.readerAt(holder.position), holder.position, range!!.length)
+                }
             }
             return true
         }
 
         private fun openNext(): Boolean {
+            val all = runs ?: (if (source.sortByFirstTime) byFirstTime(source.runs, type, cancelled) else source.runs).also { runs = it }
             runIndex++
-            val run = source.runs.getOrNull(runIndex)
+            seeks = 0
+            val run = all.getOrNull(runIndex)
             if (run == null) {
                 ended = true
                 return false
@@ -294,7 +338,7 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
             }
 
             override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int): Int {
-                ensure(pendingLength + length)
+                ensure(pendingLength.toLong() + length)
                 val n = input.read(pending, pendingLength, length)
                 if (n == C.RESULT_END_OF_INPUT) {
                     if (allowEndOfInput) return C.RESULT_END_OF_INPUT
@@ -305,7 +349,7 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
             }
 
             override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
-                ensure(pendingLength + length)
+                ensure(pendingLength.toLong() + length)
                 data.readBytes(pending, pendingLength, length)
                 pendingLength += length
             }
@@ -331,15 +375,20 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
                     count = main.coerceIn(0, count - 4)
                 }
                 val time = timeUs + offsetUs
-                if (timeUs != C.TIME_UNSET && !source.skip(index, time)) queue.addLast(Sample(pending.copyOfRange(from, from + count), time, flags))
+                if (timeUs != C.TIME_UNSET && !source.skip(index, time)) {
+                    queue.addLast(Sample(pending.copyOfRange(from, from + count), time, flags))
+                    queuedBytes += count
+                }
                 // 다음 표본의 앞부분(offset 바이트)을 앞으로 당긴다.
                 System.arraycopy(pending, end, pending, 0, offset)
                 pendingLength = offset
             }
 
-            private fun ensure(capacity: Int) {
+            /** 표본 자리를 [capacity] 바이트까지 넓힌다 — [RemuxLimits.MAX_SAMPLE_BYTES] 를 넘으면 담지 않는다(따로 된 파일로 남는다). */
+            private fun ensure(capacity: Long) {
                 if (capacity <= pending.size) return
-                pending = pending.copyOf(maxOf(capacity, pending.size * 2))
+                if (!RemuxLimits.sampleFits(capacity)) throw SampleTooLarge()
+                pending = pending.copyOf(minOf(maxOf(capacity, pending.size * 2L), RemuxLimits.MAX_SAMPLE_BYTES.toLong()).toInt())
             }
         }
     }
@@ -390,12 +439,24 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
         // 들지 않는다(WebM 은 AV1 을 담지 못한다). 가로채기가 AV1 을 거절하는 까닭(BridgeScripts 의 MSE_HOOK).
         private val MP4_MIMES = setOf(MimeTypes.VIDEO_H264, MimeTypes.VIDEO_H265, MimeTypes.VIDEO_MP4V, MimeTypes.VIDEO_AV1, MimeTypes.AUDIO_AAC)
 
-        /** 덩이 하나의 첫 표본 시각([type] 트랙) — 읽지 못하거나 그 트랙이 없으면 null. 가로채기가 덩이를 시각 차례로 놓을 때 쓴다. */
-        fun firstTimeUs(run: Run, type: Int): Long? = try {
-            Remux(listOf(Source(listOf(run), type))).use { it.firstTimes().firstOrNull() }
+        /**
+         * 덩이 하나의 첫 표본 시각([type] 트랙) — 읽지 못하거나 그 트랙이 없으면 null. 가로채기가 덩이를 시각 차례로 놓을 때 쓴다. [cancelled] 가
+         * 참이 되면 [Cancelled] 를 던진다(덩이가 수만 개일 수 있다 — 그만둔 저장이 끝까지 읽지 않게).
+         */
+        fun firstTimeUs(run: Run, type: Int, cancelled: () -> Boolean = { false }): Long? = try {
+            Remux(listOf(Source(listOf(run), type)), cancelled).use { it.firstTimes().firstOrNull() }
+        } catch (e: Cancelled) {
+            throw e
         } catch (e: IOException) {
             null
         }
+
+        /** [runs] 를 첫 표본 시각 차례로 — 읽지 못하는 덩이는 뺀다([Source.sortByFirstTime]). */
+        private fun byFirstTime(runs: List<Run>, type: Int, cancelled: () -> Boolean): List<Run> =
+            runs.map { it to (firstTimeUs(it, type, cancelled) ?: Long.MAX_VALUE) }
+                .filter { it.second != Long.MAX_VALUE }
+                .sortedBy { it.second }
+                .map { it.first }
 
         fun newExtractor(container: Container): Extractor = when (container) {
             Container.TS -> TsExtractor(
@@ -417,4 +478,27 @@ class Remux(sources: List<Source>, private val cancelled: () -> Boolean = { fals
             Container.WEBM -> MatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED, MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES)
         }
     }
+}
+
+/**
+ * [Remux] 의 상한 — 안드로이드에 묶이지 않은 판단만 떼어 둔다(media3 추출기는 JVM 시험에서 깨진다 — 이것은 JVM 에서 본다).
+ */
+internal object RemuxLimits {
+    /** 표본 하나의 상한 — 4K 영상의 키 프레임도 몇 MB 다. 쪽이 지은 머리가 표본 길이를 GB 로 적어도 메모리를 그만큼 잡지 않게. */
+    const val MAX_SAMPLE_BYTES = 64 * 1024 * 1024
+
+    /** 첫 시각을 정하려고 미리 읽는 표본의 바이트 상한(수는 24개) — 큰 표본 24개를 다 쥐지 않게. */
+    const val PRIME_BYTES = 64L * 1024 * 1024
+
+    /** 덩이 하나에서 되감기의 바탕 횟수 — MP4 의 `moov` 가 뒤에 있으면 두어 번, TS 는 길이를 재느라 두어 번이다. */
+    const val BASE_SEEKS = 1_024
+
+    /** 덩이가 이만큼 길 때마다 되감기를 한 번 더 준다 — 섞임이 나쁜 MP4 는 읽기 창(10 MB)마다 되감는다. */
+    const val BYTES_PER_EXTRA_SEEK = 1L * 1024 * 1024
+
+    /** 표본 자리를 [capacity] 바이트로 넓혀도 되는가. */
+    fun sampleFits(capacity: Long): Boolean = capacity <= MAX_SAMPLE_BYTES
+
+    /** 길이 [runLength] 인 덩이에서 [seeks] 번째 되감기를 따를까. */
+    fun seeksAllowed(seeks: Int, runLength: Long): Boolean = seeks <= BASE_SEEKS + runLength.coerceAtLeast(0) / BYTES_PER_EXTRA_SEEK
 }

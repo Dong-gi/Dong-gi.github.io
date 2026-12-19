@@ -662,19 +662,37 @@ class SharedOps(
     /**
      * [baseSegments] 폴더의 [names] 를(폴더는 안의 것까지) zip 에 담을 차례로 편다. 항목 수가 [MAX_TREE_ENTRIES] 를, 깊이가 [SharedPaths.MAX_SEGMENTS]
      * 를 넘으면 413 — 받기를 시작하기 **전에** 알린다. 맨 위의 휴지통은 담지 않는다.
+     *
+     * zip 안의 이름은 성분마다 [SharedPaths.zipEntryName] 으로 다듬고 같은 폴더 안에서 겹치지 않게 한다([SharedPaths.uniqueZipName]) — 표시 이름을
+     * 그대로 쓰면 역슬래시·`..` 같은 이름이 푸는 쪽에서 경로로 읽히고, 다듬어 겹친 이름은 `ZipOutputStream` 이 던져 받기가 끊긴다.
      */
     fun zipPlan(baseSegments: List<String>, names: List<String>): List<ZipItem> {
         checkMembers(names, baseSegments.isEmpty())
         val base = directory(baseSegments)
         val children = visibleChildren(base, baseSegments.isEmpty())
+        val entries = names.map { name -> children.firstOrNull { it.name == name } ?: throw OpFailure(404, "‘$name’ 을(를) 찾을 수 없습니다") }
         val out = ArrayList<ZipItem>()
-        for (name in names) {
-            val entry = children.firstOrNull { it.name == name } ?: throw OpFailure(404, "‘$name’ 을(를) 찾을 수 없습니다")
-            walk(entry, name, 1, out)
-        }
+        for ((entry, zipName) in entries.zip(zipNames(entries))) walk(entry, zipName, 1, out)
         return out
     }
 
+    /**
+     * 한 폴더 안의 [entries] 에 zip 안의 이름을 준다(차례 그대로). 다듬어도 그대로인 이름이 먼저 제 이름을 갖는다 — 다듬어 생긴 이름(`a:b` →
+     * `a_b`)이 원래 그 이름인 항목을 ` (1)` 로 밀어내지 않게.
+     */
+    private fun zipNames(entries: List<SharedEntry>): List<String> {
+        val cleaned = entries.map { SharedPaths.zipEntryName(it.name) }
+        val used = HashSet<String>()
+        val out = arrayOfNulls<String>(entries.size)
+        for (untouchedFirst in listOf(true, false)) {
+            for (i in entries.indices) {
+                if ((cleaned[i] == entries[i].name) == untouchedFirst) out[i] = SharedPaths.uniqueZipName(cleaned[i], entries[i].isDirectory, used)
+            }
+        }
+        return out.map { checkNotNull(it) }
+    }
+
+    /** [path] 는 이미 다듬은 zip 안의 경로다. 자식의 이름은 폴더마다 [zipNames] 로 준다. */
     private fun walk(entry: SharedEntry, path: String, depth: Int, out: MutableList<ZipItem>) {
         if (out.size >= maxTreeEntries) throw OpFailure(413, "항목이 너무 많습니다(${maxTreeEntries}개까지) — 폴더를 나눠 받으세요")
         if (depth > SharedPaths.MAX_SEGMENTS) throw OpFailure(413, "폴더가 너무 깊습니다(${SharedPaths.MAX_SEGMENTS}단까지)")
@@ -683,7 +701,8 @@ class SharedOps(
             return
         }
         out += ZipItem("$path/", entry)
-        for (child in tree.list(entry).sortedBy { it.name }) walk(child, "$path/${child.name}", depth + 1, out)
+        val children = tree.list(entry).sortedBy { it.name }
+        for ((child, name) in children.zip(zipNames(children))) walk(child, "$path/$name", depth + 1, out)
     }
 
     private fun hex(bytes: Int): String {

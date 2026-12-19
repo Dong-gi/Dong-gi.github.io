@@ -34,6 +34,10 @@ class NetworkRule(
 ) {
     private val regexOff = AtomicBoolean(false)
 
+    /** 남은 걸음 합이 모자라 제 예산을 다 쓰지 못하고 멈춘 적이 있다([matchesRegex]) — 여러 요청 스레드가 본다. 어림이라 경합해도 된다. */
+    @Volatile
+    private var starved = false
+
     /**
      * 정규식이 걸음 예산([ListRegex.budgetFor])을 넘어 꺼졌는가 — 그 뒤로 이 규칙은 아무것도 맞추지 않는다(목록을 다시 받거나 켜고 끄면 엔진을
      * 새로 지으며 되살아난다). 예산을 넘은 요청에도 맞지 않은 것으로 친다 — 막는 규칙이면 막지 않고, 예외면 풀어 주지 않는다.
@@ -67,14 +71,37 @@ class NetworkRule(
         return p.matches(if (p.matchCase) req.url else req.urlLower, req.hostStart, req.hostEnd)
     }
 
-    /** 정규식 규칙 — 예산을 넘으면 이 요청에는 맞지 않은 것으로 치고 규칙을 끈다(처음 끈 부름만 [Request.onRegexDisabled] 에 알린다). */
+    /**
+     * 정규식 규칙 — 제 예산([ListRegex.budgetFor])을 넘으면 이 요청에는 맞지 않은 것으로 치고 규칙을 끈다(처음 끈 부름만 [Request.onRegexDisabled] 에
+     * 알린다). 요청 하나에서 목록 하나의 정규식들이 쓰는 걸음 합에도 상한이 있다([Request.regexLeft] — 목록마다 따로) — 남은 걸음이 모자라 멈춘 것은
+     * 이 요청에서만 맞지 않은 것으로 치고 **규칙을 끄지 않는다**(규칙의 탓이 아니다). 막는 규칙이면([Request.skipStarved]) [starved] 를 세워, 다음부터
+     * 남은 걸음이 제 예산보다 적을 때는 **돌리지 않고 건너뛴다** — 무거운 규칙 하나가 요청마다 남은 합을 다 먹어 뒤의 규칙이 늘 밀리지 않게. 제
+     * 예산만큼 남았을 때 다시 돌려, 그 안에 끝나면 [starved] 를 내리고 넘으면 끈다. 예외는 건너뛰지 않는다(빠지면 풀어 줄 요청을 막는다).
+     */
     private fun matchesRegex(regex: ListRegex, req: Request): Boolean {
         if (regexOff.get()) return false
-        return when (regex.find(if (regex.ignoreCase) req.urlLower else req.url)) {
-            ListRegex.Result.MATCH -> true
-            ListRegex.Result.NO_MATCH -> false
+        val slot = req.regexSlots?.get(this) ?: 0
+        val left = req.regexLeft[slot]
+        val input = if (regex.ignoreCase) req.urlLower else req.url
+        val own = ListRegex.budgetFor(input.length)
+        if (left <= 0 || (req.skipStarved && starved && left < own)) {
+            req.regexCapped = true
+            return false
+        }
+        val result = regex.find(input, minOf(own, left), req.regexSteps)
+        req.regexLeft[slot] = left - req.regexSteps[0]
+        return when (result) {
+            ListRegex.Result.MATCH, ListRegex.Result.NO_MATCH -> {
+                if (req.skipStarved && starved) starved = false
+                result == ListRegex.Result.MATCH
+            }
             ListRegex.Result.OVER_BUDGET -> {
-                if (regexOff.compareAndSet(false, true)) req.onRegexDisabled?.invoke(this)
+                if (own <= left) {
+                    if (regexOff.compareAndSet(false, true)) req.onRegexDisabled?.invoke(this)
+                } else {
+                    if (req.skipStarved) starved = true
+                    req.regexCapped = true
+                }
                 false
             }
         }
@@ -92,8 +119,12 @@ class NetworkRule(
 /** 요소 숨김 규칙 하나(`##`·`#@#`). [include] 가 비면 모든 쪽(일반 규칙). */
 class CosmeticRule(val selector: String, val exception: Boolean, val include: List<String>, val exclude: List<String>)
 
-/** 목록 하나를 읽은 것. */
-class ParsedList(val network: List<NetworkRule>, val cosmetic: List<CosmeticRule>, val skipped: Int)
+/** 목록 하나를 읽은 것. [regexProgram] 은 받은 정규식 규칙들의 명령 수 합. */
+class ParsedList(val network: List<NetworkRule>, val cosmetic: List<CosmeticRule>, val skipped: Int, val regexProgram: Long = 0) {
+
+    /** 쥔 무게의 어림 — 규칙 수와 정규식 명령 수의 합(엔진을 짓다 메모리가 모자랄 때 끌 목록을 고르는 데). */
+    val weight: Long get() = network.size.toLong() + cosmetic.size + regexProgram
+}
 
 /**
  * 광고 목록(ABP·uBO·AdGuard 의 공통 문법과 hosts 꼴)을 읽는다. **맞출 수 없는 규칙은 건너뛴다** — 응답을 고치는 것(`$csp`·`$replace`·
@@ -102,10 +133,21 @@ class ParsedList(val network: List<NetworkRule>, val cosmetic: List<CosmeticRule
  */
 object FilterParser {
 
+    /**
+     * 목록 하나가 쥐는 정규식 규칙 수의 상한. 명령 수 상한([ListRegex.MAX_PROGRAM])은 규칙마다라, 짧은 정규식 규칙을 백만 줄 넣은 목록 하나가
+     * 메모리를 GB 단위로 쓰게 할 수 있었다(엔진을 지을 때마다 — 앱을 켤 때도 — 프로세스가 죽는다). 목록 넷을 모두 합쳐도 수십 개다.
+     */
+    const val MAX_REGEX_RULES = 1_000
+
+    /** 목록 하나의 정규식 명령 수 합의 상한 — 명령 하나에 바이트 열 남짓과 글자 모둠 하나가 든다. 목록 넷을 모두 합쳐도 수천이다. */
+    const val MAX_REGEX_PROGRAM = 500_000
+
     fun parse(text: String): ParsedList {
         val network = ArrayList<NetworkRule>()
         val cosmetic = ArrayList<CosmeticRule>()
         var skipped = 0
+        var regexRules = 0
+        var regexProgram = 0L
         text.lineSequence().forEach { raw ->
             val line = raw.trim()
             if (line.isEmpty() || line.startsWith("!") || line.startsWith("[") || (line.startsWith("#") && !line.startsWith("##") && !line.startsWith("#@#"))) {
@@ -115,11 +157,29 @@ object FilterParser {
             when {
                 cosmeticRule != null -> cosmetic += cosmeticRule
                 isCosmeticSyntax(line) -> skipped++
-                else -> network(line)?.let { network += it } ?: skipped++
+                else -> {
+                    // 정규식 규칙은 상한([MAX_REGEX_RULES]·[MAX_REGEX_PROGRAM]) 안에서만 — 넘는 것은 건너뛴다(수 상한에 닿은 뒤로는 읽지도 않는다).
+                    val rule = network(line, regexAllowed = regexRules < MAX_REGEX_RULES)
+                    val regex = rule?.regex
+                    when {
+                        rule == null -> skipped++
+                        regex != null && !regexFits(regexRules, regexProgram, regex.size) -> skipped++
+                        else -> {
+                            if (regex != null) {
+                                regexRules++
+                                regexProgram += regex.size
+                            }
+                            network += rule
+                        }
+                    }
+                }
             }
         }
-        return ParsedList(network, cosmetic, skipped)
+        return ParsedList(network, cosmetic, skipped, regexProgram)
     }
+
+    /** 정규식 규칙 하나([size] 명령)를 더 받을까 — 이미 받은 것이 [rules] 개·[program] 명령일 때. */
+    internal fun regexFits(rules: Int, program: Long, size: Int): Boolean = rules < MAX_REGEX_RULES && program + size <= MAX_REGEX_PROGRAM
 
     // ── 요소 숨김 ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -158,14 +218,103 @@ object FilterParser {
         return CosmeticRule(selector, exception, include, exclude)
     }
 
-    /** 브라우저가 그대로 아는 CSS 선택자인가 — uBO·ABP·AdGuard 의 절차 선택자와 스크립트·HTML 규칙은 아니다. */
-    private fun isPlainSelector(s: String): Boolean {
+    /**
+     * 브라우저가 그대로 아는 CSS 선택자인가 — uBO·ABP·AdGuard 의 절차 선택자와 스크립트·HTML 규칙은 아니다. 그리고 **제 규칙 밖으로 넘치지
+     * 않는가**([closedSelector]) — 숨김 규칙들은 한 `<style>` 에 이어 붙으므로([CosmeticEngine.css]) 한 줄이 뒤 규칙(사용자가 숨긴 요소 포함)을
+     * 삼키거나 다른 규칙을 들여올 수 있다.
+     */
+    internal fun isPlainSelector(s: String): Boolean {
         if (s.startsWith("+") || s.startsWith("^")) return false
         if ('{' in s || '}' in s) return false
+        if (!closedSelector(s)) return false
         return PROCEDURAL.none { s.contains(it, ignoreCase = true) }
     }
 
-    private val PROCEDURAL = listOf(
+    /**
+     * 선택자가 제 자리에서 닫히는가 — CSS 의 낱말 나누기(토큰화)를 흉내 낸다. 거르는 것: 맨 앞 `@`(`@import url(…);x` 는 규칙을 들여오고 `@media` 는
+     * 뒤를 감싼다)와 맨 앞 `<!--`·`-->`(스타일 시트의 맨 윗자리에서는 버려지는 낱말이라 그 뒤의 `@` 가 맨 앞이 된다), 따옴표 밖의 주석 꼴(슬래시 뒤 별표, 별표 뒤 슬래시 — 닫히지 않은 주석은 뒤를 모두 먹는다), 따옴표 밖의 `;`, 탭 밖의 제어 글자,
+     * 닫히지 않은 따옴표, 짝이 맞지 않는 `(`·`[`(열린 묶음은 그 뒤의 `{…}` 까지 삼킨다), 끝의 홀로 선 `\`(뒤에 붙는 `{` 를 글자로 만든다), `url(`
+     * (이스케이프로 쓴 이름도 — 따옴표 없는 `url(` 은 따옴표·괄호를 다르게 읽어 짝 검사를 비켜 간다. 선택자에는 쓸 일이 없다). 따옴표 **안**의 `;`·
+     * 주석 꼴·괄호는 글자일 뿐이라 받는다 — `[href^="…"]`·`[style*="a;b"]` 같은 목록의 규칙이 그대로 산다(그래서 사용자 숨김의
+     * [HideSelectors.isSafeSelector] 를 쓰지 않는다 — 그것은 따옴표를 거부한다).
+     */
+    internal fun closedSelector(s: String): Boolean {
+        val head = s.trimStart()
+        if (head.startsWith("@") || head.startsWith("<!--") || head.startsWith("-->")) return false
+        val open = CharArray(s.length)
+        var depth = 0
+        var quote = ' '
+        // 지금 읽는 이름(낱말)의 길이와 그것이 여태 `url` 의 앞부분인가 — `(` 앞의 이름이 `url` 이면 거른다.
+        var nameLength = 0
+        var urlSoFar = true
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (isControl(c)) return false
+            if (c == '\\') {
+                // 다음 글자는 낱말의 일부다(구조가 아니다) — 끝에 홀로 서면 뒤에 붙는 글자를 먹는다.
+                if (i + 1 >= s.length || isControl(s[i + 1])) return false
+                if (quote != ' ') {
+                    i += 2
+                    continue
+                }
+                // 따옴표 밖의 이스케이프는 이름의 글자 하나다 — 16진(여섯 자리까지, 뒤의 빈칸 하나는 그 일부)이면 그 글자로 풀어 이름에 더한다.
+                var j = i + 1
+                var code = 0
+                while (j < s.length && j - i <= 6 && Character.digit(s[j], 16) >= 0) {
+                    code = code * 16 + Character.digit(s[j], 16)
+                    j++
+                }
+                val decoded: Char
+                if (j > i + 1) {
+                    decoded = if (code in 1..0xFFFF) code.toChar() else '\uFFFD'
+                    if (j < s.length && (s[j] == ' ' || s[j] == '\t')) j++
+                } else {
+                    decoded = s[j]
+                    j++
+                }
+                urlSoFar = urlSoFar && nameLength < 3 && decoded.lowercaseChar() == "url"[nameLength]
+                nameLength++
+                i = j
+                continue
+            }
+            if (quote != ' ') {
+                if (c == quote) quote = ' '
+                i++
+                continue
+            }
+            if (c.isLetterOrDigit() || c == '-' || c == '_' || c.code >= 0x80) {
+                urlSoFar = urlSoFar && nameLength < 3 && c.lowercaseChar() == "url"[nameLength]
+                nameLength++
+                i++
+                continue
+            }
+            when (c) {
+                '"', '\'' -> quote = c
+                ';' -> return false
+                '/' -> if (i + 1 < s.length && s[i + 1] == '*') return false
+                '*' -> if (i + 1 < s.length && s[i + 1] == '/') return false
+                '(', '[' -> {
+                    if (c == '(' && nameLength == 3 && urlSoFar) return false
+                    open[depth++] = c
+                }
+                ')', ']' -> {
+                    val want = if (c == ')') '(' else '['
+                    if (depth == 0 || open[depth - 1] != want) return false
+                    depth--
+                }
+            }
+            nameLength = 0
+            urlSoFar = true
+            i++
+        }
+        return quote == ' ' && depth == 0
+    }
+
+    /** 선택자에 둘 수 없는 제어 글자 — 탭만 받는다(CSS 의 빈칸이고 목록의 속성 값에 실제로 든다). 줄바꿈 꼴(LF·CR·FF)은 닫히지 않은 글을 끝내 뒤를 엉클어 놓는다. */
+    private fun isControl(c: Char): Boolean = (c < ' ' && c != '\t') || c == '\u007f'
+
+    internal val PROCEDURAL = listOf(
         ":has-text(", ":contains(", ":-abp-", ":xpath(", ":upward(", ":matches-css", ":matches-attr", ":matches-path", ":matches-prop",
         ":min-text-length(", ":watch-attr(", ":remove(", ":remove-attr(", ":remove-class(", ":style(", ":others(", ":if(", ":if-not(",
         ":nth-ancestor(", ":shadow", ":matches-media(", "+js(",
@@ -178,8 +327,8 @@ object FilterParser {
     private val HOST_RULE = Regex("\\|\\|([a-z0-9-]+(\\.[a-z0-9-]+)*)\\^")
     private val OPTION = Regex("~?[a-z0-9_-]+(=.*)?")
 
-    /** 한 줄을 네트워크 규칙으로. 쓸 수 없으면 null. */
-    fun network(line: String): NetworkRule? {
+    /** 한 줄을 네트워크 규칙으로. 쓸 수 없으면 null. [regexAllowed] 가 false 면 정규식 규칙은 읽지 않고 null(목록의 상한 — [parse]). */
+    fun network(line: String, regexAllowed: Boolean = true): NetworkRule? {
         HOSTS_PREFIXES.firstOrNull { line.startsWith(it) }?.let { prefix ->
             val host = line.substring(prefix.length).trim().substringBefore(' ').substringBefore('#').lowercase(Locale.ROOT)
             if (host.isEmpty() || host == "localhost" || host == "0.0.0.0" || !HOST_CHARS.matches(host)) return null
@@ -211,6 +360,7 @@ object FilterParser {
         // 주 문서만 막으라는 규칙은 쓰지 않는다(막은 쪽을 보일 화면이 없다).
         if (!pageLevel && (o.blocksDocumentOnly || o.types == 0)) return null
         if (rest.length > 2 && rest.startsWith("/") && rest.endsWith("/")) {
+            if (!regexAllowed) return null
             // 우리 엔진이 받지 않는 꼴(앞뒤 보기 등)·틀린 꼴·너무 긴 것은 건너뛴다([ListRegex] — 되짚지 않아 주소 길이에 비례하는 시간).
             val regex = ListRegex.compile(rest.substring(1, rest.length - 1), ignoreCase = !o.matchCase) ?: return null
             return NetworkRule(line, exception, null, regex, null, o.types, o.party, o.include, o.exclude, o.important, null,

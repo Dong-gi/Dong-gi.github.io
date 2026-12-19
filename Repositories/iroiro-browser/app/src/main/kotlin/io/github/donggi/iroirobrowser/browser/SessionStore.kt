@@ -22,12 +22,24 @@ class SessionStore(context: Context) {
 
     private val file = AtomicFile(File(context.filesDir, "session.json"))
 
+    companion object {
+        /** 세션에 남기는 주소의 길이 상한(방문 기록과 같다). */
+        const val MAX_URL = 8 * 1024
+
+        /**
+         * 세션에 남길 주소 — **http(s) 이고 [MAX_URL] 이하**일 때만 그대로, 아니면 빈 글(빈 탭). `data:` 는 수십 MB 일 수 있고 `about:blank` 는 빈
+         * 탭이며, `javascript:`·`blob:` 은 되살리면 빈 탭에서 스크립트를 돌리거나(되살린 탭이 그 주소를 연다) 열리지 않는다.
+         */
+        fun savable(url: String): String = url.takeIf { it.length <= MAX_URL && ExternalLinks.isHttp(it) }.orEmpty()
+    }
+
     fun load(): Session? = try {
         val json = JSONObject(file.readFully().decodeToString())
         val array = json.getJSONArray("tabs")
         val tabs = (0 until array.length()).map { i ->
             val o = array.getJSONObject(i)
-            Saved(o.optString("url"), o.optString("title"), o.optBoolean("desktop"))
+            // 옛 판이 남긴 javascript:·blob: 주소도 되살리지 않는다.
+            Saved(savable(o.optString("url")), o.optString("title"), o.optBoolean("desktop"))
         }
         Session(tabs, json.optInt("selected"))
     } catch (e: IOException) {

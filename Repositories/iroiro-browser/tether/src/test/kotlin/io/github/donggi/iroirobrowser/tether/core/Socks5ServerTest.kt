@@ -309,6 +309,38 @@ class Socks5ServerTest {
     }
 
     @Test
+    fun UDP_원격_쪽에_막힌_출발지가_보낸_것은_손님에게_넘기지_않는다() {
+        // 원격 쪽 소켓은 와일드카드에 묶여 누구나 그 포트로 보낼 수 있다 — 폰의 다른 앱·LAN·같은 그룹의 다른 손님(막힌 출발지)이 포트를
+        // 맞혀도 손님에게 꽂히지 않는다. 여기서는 127.0.0.2 를 막힌 곳으로 삼는다.
+        val echo = closer.keep(UdpEcho())
+        val blockedSource = InetAddress.getByName("127.0.0.2")
+        val opened = CopyOnWriteArrayList<DatagramSocket>()
+        val recording = object : Outbound {
+            override fun connect(address: InetAddress, port: Int, timeoutMs: Int): Socket = Outbound.DIRECT.connect(address, port, timeoutMs)
+
+            override fun openUdp(): DatagramSocket = Outbound.DIRECT.openUdp().also { opened += it }
+        }
+        val srv = server(testEnv(destinations = TestDestinations(blocked = setOf(blockedSource)), outbound = recording))
+        val (_, relayPort) = associate(srv.actualPort)
+        val client = closer.keep(DatagramSocket(0, LOOPBACK))
+        client.sendTo(relayPort, udpPacket(1, byteArrayOf(127, 0, 0, 1), echo.port, "ping".toByteArray()))
+        assertTrue(client.receiveOrNull() != null, "정상 답은 온다")
+        val remotePort = opened.single().localPort
+        val injected = "injected".toByteArray()
+
+        val sneaky = closer.keep(DatagramSocket(0, blockedSource))
+        sneaky.send(DatagramPacket(injected, injected.size, LOOPBACK, remotePort))
+        assertNull(client.receiveOrNull(800), "막힌 출발지의 것은 버린다")
+
+        // 막히지 않은 출발지의 것은 넘어간다(견줌 표는 없다 — 머리말의 남는 한계). 위의 null 이 시험 장치 탓이 아님을 보이는 대조이기도 하다.
+        val open = closer.keep(DatagramSocket(0, LOOPBACK))
+        open.send(DatagramPacket(injected, injected.size, LOOPBACK, remotePort))
+        val got = client.receiveOrNull() ?: fail("막히지 않은 출발지의 것은 넘어갔어야 한다")
+        assertContentEquals(byteArrayOf(0, 0, 0, 1, 127, 0, 0, 1, (open.localPort shr 8).toByte(), open.localPort.toByte()), got.copyOfRange(0, 10))
+        assertEquals("injected", String(got.copyOfRange(10, got.size)))
+    }
+
+    @Test
     fun UDP_이름_목적지는_첫_패킷을_버리고_뒤에서_풀어_다음부터_보낸다() {
         val echo = closer.keep(UdpEcho())
         val names = TestDestinations(names = mapOf("udp.test" to listOf(LOOPBACK)))

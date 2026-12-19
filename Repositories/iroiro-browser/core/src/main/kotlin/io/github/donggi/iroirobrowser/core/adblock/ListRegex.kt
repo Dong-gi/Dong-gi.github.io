@@ -55,6 +55,9 @@ class ListRegex private constructor(
      */
     fun find(input: CharSequence, budget: Long = budgetFor(input.length)): Result = run(input, budget, null)
 
+    /** [find] 와 같되 든 걸음을 [used] 의 첫 칸에 적는다 — 요청 하나의 걸음 합([Request.regexLeft])을 세는 데. */
+    fun find(input: CharSequence, budget: Long, used: LongArray): Result = run(input, budget, used)
+
     /** [input] 을 끝까지 맞추는 데 든 걸음(예산 없이) — 예산을 정하는 근거와 시험. */
     internal fun stepsFor(input: CharSequence): Long {
         val out = LongArray(1)
@@ -203,6 +206,58 @@ class ListRegex private constructor(
 
         /** 주소 길이 [length] 의 걸음 예산. */
         fun budgetFor(length: Int): Long = BASE_STEPS + STEPS_PER_CHAR * length
+
+        /**
+         * 요청 하나에서 **목록 하나의 정규식 규칙을 합쳐** 쓰는 걸음의 몫의 바탕 — 규칙 하나의 예산([budgetFor])의 이 배. 예산은 규칙마다라 정규식 규칙이
+         * 많은 목록이면 요청 하나에 (규칙 수 × 예산)이 들었다. 넘으면 그 요청에서는 그 목록의 남은 정규식 규칙을 보지 않는다(규칙을 끄지는 않는다 —
+         * [NetworkRule]). 정규식 규칙 하나가 정직하게 제 예산을 거의 다 쓸 수 있으므로 그 몇 배다. 잰 값(`RealListsBenchmark` — 들어 있는 목록 넷,
+         * 일부러 지은 긴 주소 포함, 2026-12): 목록 하나의 정규식들이 요청 하나에 쓰는 걸음의 합은 많아야 규칙 하나 예산의 1.08배(EasyList, 정규식 18개
+         * — uBO 28개 0.87배, EasyPrivacy 7개 0.01배), 넷을 모두 합쳐 1.29배다.
+         */
+        const val REQUEST_BUDGET_FACTOR = 4L
+
+        /**
+         * 목록의 정규식 규칙이 이만큼 늘 때마다 그 목록의 몫에 규칙 하나의 예산을 하나 더 준다 — 몫이 규칙 수에 비례한다. 못 박으면 사용자가 정규식
+         * 규칙을 수백 개 더한 목록에서 뒤쪽 규칙이 요청마다 늘 밀린다. 실제 규칙은 예산의 수십분의 일을 쓴다.
+         */
+        const val RULES_PER_EXTRA_BUDGET = 16
+
+        /**
+         * 목록 하나의 몫의 배수 상한 — 정규식 규칙 192개에서 닿는다(규칙 1,000개의 목록이면 66배였을 것). 잰 값 가운데 가장 큰 목록(1.08배)의
+         * 열다섯 배 남짓이다 — 그 목록의 규칙 하나가 긴 주소에서 쓰는 걸음(평균 0.06배)이면 규칙 250개 남짓이 다 든다. 짧은 보통 주소에서는 훨씬 많이.
+         */
+        const val MAX_REQUEST_FACTOR = 16L
+
+        /**
+         * 모든 목록을 합한 몫의 배수 상한 — 목록 수에 비례해 끝없이 늘지 않게. 잰 값(넷을 합쳐 1.29배)의 스물다섯 배 남짓이고, 들어 있는 넷의 몫(합
+         * 14배 — [requestFactor] 로 5·4·5, 정규식 없는 YousList 는 0)이 다 들고도 사용자가 더한 목록에 18배가 남는다. 100 자 주소면 한쪽(막기·풀어
+         * 주기)에 걸음 93만 남짓이다.
+         */
+        const val MAX_TOTAL_FACTOR = 32L
+
+        /** 정규식 규칙이 [rules] 개인 목록 하나의 몫 — 규칙 하나의 예산의 몇 배인가. */
+        fun requestFactor(rules: Int): Long = minOf(REQUEST_BUDGET_FACTOR + rules / RULES_PER_EXTRA_BUDGET, MAX_REQUEST_FACTOR)
+
+        /** 주소 길이 [length] 인 요청 하나에서 정규식 규칙이 [rules] 개인 목록 하나가 쓰는 걸음의 상한(합 상한으로 깎기 전). */
+        fun requestBudgetFor(length: Int, rules: Int = 0): Long = requestFactor(rules) * budgetFor(length)
+
+        /**
+         * 목록마다 정규식 규칙 수 [rules] 로 정한 몫(배수) — 합이 [MAX_TOTAL_FACTOR] 를 넘으면 **고르게** 깎는다(max-min): 작은 몫부터 다 주고, 남은
+         * 것을 그보다 큰 목록들이 똑같이 나눈다. 그래서 몫이 작은 목록(들어 있는 넷 따위)은 목록이 많아져도 마지막까지 제 몫을 다 받고, 큰 목록끼리는
+         * 같은 몫이 된다 — 차례(더한 순서)에 기대지 않는다. 정규식이 없는 목록은 0.
+         */
+        fun shares(rules: IntArray): DoubleArray {
+            val want = DoubleArray(rules.size) { if (rules[it] == 0) 0.0 else requestFactor(rules[it]).toDouble() }
+            val out = DoubleArray(rules.size)
+            var left = MAX_TOTAL_FACTOR.toDouble()
+            val order = rules.indices.filter { want[it] > 0 }.sortedBy { want[it] }
+            for ((k, i) in order.withIndex()) {
+                val level = left / (order.size - k)
+                out[i] = minOf(want[i], level)
+                left -= out[i]
+            }
+            return out
+        }
 
         /** 묶음이 겹치는 깊이의 상한. */
         private const val MAX_DEPTH = 32

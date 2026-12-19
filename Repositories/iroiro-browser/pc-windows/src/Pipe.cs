@@ -314,6 +314,12 @@ namespace WebTether
         public Func<int> ConsoleSession = () => { uint s = PipeNative.WTSGetActiveConsoleSessionId(); return s == 0xFFFFFFFF ? -1 : (int)s; };
         /// <summary>시작 실패의 까닭(선점 등) — 없으면 null.</summary>
         public string StartError { get; private set; }
+        /// <summary>같은 까닭의 거절 기록을 한 줄로 묶는 동안(ms). 거절을 쏟는 손님이 로그를 밀어내지 못하게.</summary>
+        public const int RejectLogQuietMs = 1000;
+        // 거절 기록 묶기 — Serve 는 고리 스레드 하나에서만 돈다(잠금 없음).
+        string rejectWhy;
+        int rejectLoggedAt;
+        int rejectSuppressed;
 
         public PipeServer(string name, PipeSecurity security, Func<PipeClientInfo, Dictionary<string, string>, Dictionary<string, string>> handle,
                           Action<string> log)
@@ -397,15 +403,18 @@ namespace WebTether
                 {
                     var who = Identify(h);
                     var why = PipeClientCheck.Verdict(who, ConsoleSession());
-                    var req = PipeMessage.Read(stream);
                     Dictionary<string, string> reply;
                     if (why != null)
                     {
-                        if (log != null) log("손님 거절 — " + why + " (" + who + ")");
+                        // 거절할 손님의 요청은 읽지 않는다 — 읽으면 아무것도 보내지 않는 손님이 시한(ClientTimeoutMs)까지 서버를 붙잡아(하나씩
+                        // 받는다) 트레이의 상태 읽기·끊기가 시한을 넘긴다. 답을 쓰고 곧바로 닫는다(출력 버퍼 64 KiB 라 쓰기는 막히지 않는다 —
+                        // 손님은 닫힌 뒤에도 버퍼의 답을 읽는다, PipeClient.Send).
+                        LogReject(why, who);
                         reply = new Dictionary<string, string> { { "ok", "0" }, { "error", "거절: " + why } };
                     }
                     else
                     {
+                        var req = PipeMessage.Read(stream);
                         var bad = PipeCommands.Validate(req);
                         reply = bad != null ? new Dictionary<string, string> { { "ok", "0" }, { "error", bad } } : handle(who, req);
                     }
@@ -417,6 +426,32 @@ namespace WebTether
                         log(deadline.Expired ? "파이프 손님이 시한(" + ClientTimeoutMs + " ms) 안에 끝내지 않아 끊었습니다" : "파이프 손님 처리 실패: " + ex.GetType().Name);
                 }
             }
+        }
+
+        /// <summary>
+        /// 거절 기록 — 같은 까닭이면 RejectLogQuietMs 에 한 줄. 묶은 수는 그 까닭의 다음 줄에 붙이고, 까닭이 바뀌면 앞 까닭의 묶음을 먼저 한 줄로
+        /// 내보낸다(다른 까닭의 줄에 붙지 않게). 그 뒤 거절이 없으면 마지막 묶음은 남지 않는다.
+        /// </summary>
+        void LogReject(string why, PipeClientInfo who)
+        {
+            if (log == null) return;
+            int now = Environment.TickCount;
+            bool same = why == rejectWhy;
+            if (same && unchecked((uint)(now - rejectLoggedAt)) < RejectLogQuietMs) // TickCount 는 49.7일마다 돈다 — 부호 없는 차
+            {
+                rejectSuppressed++;
+                return;
+            }
+            string more = "";
+            if (rejectSuppressed > 0)
+            {
+                if (same) more = " · 그 앞에 묶어 적지 않은 같은 거절 " + rejectSuppressed + "건";
+                else log("손님 거절 — " + rejectWhy + " · 묶어 적지 않은 같은 거절 " + rejectSuppressed + "건");
+            }
+            rejectWhy = why;
+            rejectLoggedAt = now;
+            rejectSuppressed = 0;
+            log("손님 거절 — " + why + " (" + who + ")" + more);
         }
 
         /// <summary>손님의 PID·세션·토큰(가장해서 읽고 곧바로 되돌린다 — 가장한 채 아무것도 열지 않는다).</summary>
@@ -652,7 +687,13 @@ namespace WebTether
                     {
                         try
                         {
-                            PipeMessage.Write(c, req);
+                            try { PipeMessage.Write(c, req); }
+                            catch (IOException)
+                            {
+                                if (deadline.Expired) throw;
+                                // 서버가 요청을 읽지 않고 거절 답을 쓴 뒤 닫았을 수 있다(PipeServer.Serve) — 버퍼에 남은 답을 읽어 본다.
+                                // 답이 없으면 Read 가 던진다(아래의 IOException).
+                            }
                             return PipeMessage.Read(c);
                         }
                         finally { expired = deadline.Expired; }

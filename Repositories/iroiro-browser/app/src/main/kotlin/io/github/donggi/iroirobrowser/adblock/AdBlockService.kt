@@ -1,5 +1,7 @@
 package io.github.donggi.iroirobrowser.adblock
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
@@ -8,6 +10,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.AtomicFile
 import android.util.Log
@@ -18,6 +21,7 @@ import io.github.donggi.iroirobrowser.core.adblock.AdBlocker
 import io.github.donggi.iroirobrowser.core.adblock.Domains
 import io.github.donggi.iroirobrowser.core.adblock.FilterParser
 import io.github.donggi.iroirobrowser.core.adblock.ListRegex
+import io.github.donggi.iroirobrowser.core.adblock.NetworkRule
 import io.github.donggi.iroirobrowser.core.adblock.ParsedList
 import io.github.donggi.iroirobrowser.net.HttpFetcher
 import io.github.donggi.iroirobrowser.proxy.NetErrors
@@ -55,11 +59,23 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         @Volatile var expiresMs: Long = DEFAULT_EXPIRES_MS
         @Volatile var ruleCount: Int = 0
         @Volatile var error: String? = null
+
+        /** 사용자가 켜고 끈 횟수 — 일꾼이 끄기 전에 그 사이 사용자가 손댔는지 본다([turnOff]). [stateLock] 안에서 바꾼다. */
+        @Volatile internal var toggles: Int = 0
     }
 
     fun interface Listener {
         fun onChanged()
     }
+
+    /** 엔진을 짓다 던진 때 끌 목록의 후보([culprit]) — 들어 있는 목록인가와 무게([ParsedList.weight] — 아직 읽지 못한 것은 [estimate]). */
+    internal class Candidate(val builtin: Boolean, val weight: Long)
+
+    /** 지난 프로세스가 끝난 까닭 하나 — [ApplicationExitInfo] 에서 쓰는 것만(JVM 시험이 지을 수 있게). */
+    internal class PastExit(val pid: Int, val process: String, val timestamp: Long, val reason: Int)
+
+    /** 읽은 목록 — 일꾼이 그 목록을 볼 때의 [FilterList.toggles] 와 함께. */
+    private class Parsed(val list: FilterList, val parsed: ParsedList, val seen: Int)
 
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("adblock", Context.MODE_PRIVATE)
@@ -67,6 +83,9 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "web-adblock").apply { isDaemon = true } }
     private val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<Listener>()
+
+    /** 목록의 켜짐·실패 글을 사용자(메인 스레드)와 일꾼이 함께 바꿀 때 — [setListEnabled] 와 [turnOff] 의 차례. */
+    private val stateLock = Any()
 
     /** 지금의 엔진. 아직 짓지 않았거나 켠 목록이 없으면 null. */
     @Volatile
@@ -164,7 +183,13 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
 
     /** 목록을 켜거나 끈다. 켰는데 아직 받지 않았으면 바로 받는다. */
     fun setListEnabled(list: FilterList, on: Boolean) {
-        list.enabled = on
+        synchronized(stateLock) {
+            // 일꾼이 짓다 이 목록을 끄려던 참이면 사용자의 뜻이 이긴다(turnOff 가 toggles 를 본다).
+            list.toggles++
+            list.enabled = on
+            // 읽지 못해 꺼졌던 목록을 사용자가 다시 켰다 — 그 까닭은 지운다(또 그러면 다시 끄고 적는다 — rebuildEngine).
+            if (on && list.error in BUILD_ERRORS) list.error = null
+        }
         saveLists()
         task {
             if (on && !file(list).exists()) update(force = true, only = list) else rebuild()
@@ -172,9 +197,9 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         notifyChanged()
     }
 
-    /** 사용자가 주소로 더한 목록 — 더하자마자 받는다. */
+    /** 사용자가 주소로 더한 목록 — 더하자마자 받는다. https 주소만 받는다([isListUrl] — 화면이 먼저 거른다). */
     fun addList(url: String, title: String): FilterList? {
-        if (lists.any { it.url == url }) return null
+        if (!isListUrl(url) || lists.any { it.url == url }) return null
         val list = FilterList("custom-" + Integer.toHexString(url.hashCode()) + "-" + (System.currentTimeMillis() % 100000), title, url, builtin = false)
         listStore += list
         saveLists()
@@ -207,13 +232,16 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
     // ── 일꾼 ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     /**
-     * 일꾼의 일 하나 — 뜻밖의 예외(런타임)를 여기서 잡는다. 일꾼 스레드 밖으로 나가면 앱이 죽는다(하루 한 번의 갱신이면 뒤에서 말없이).
-     * [done] 은 실패해도 메인 스레드에서 부른다(갱신 일감이 끝났다고 알려야 한다).
+     * 일꾼의 일 하나 — 뜻밖의 예외(런타임)와 메모리·스택이 모자란 것(`OutOfMemoryError`·`StackOverflowError`)을 여기서 잡는다. 일꾼 스레드 밖으로
+     * 나가면 앱이 죽는다(하루 한 번의 갱신이면 뒤에서 말없이, 엔진을 짓다 그러면 켤 때마다). 목록 탓인 것은 [rebuildEngine] 이 먼저 그 목록만 끈다
+     * — 여기는 마지막 그물이다. [done] 은 실패해도 메인 스레드에서 부른다(갱신 일감이 끝났다고 알려야 한다).
      */
     private fun task(done: (() -> Unit)? = null, block: () -> Unit) = worker.execute {
         try {
             block()
         } catch (e: RuntimeException) {
+            debugLog("adblock task failed ${e.javaClass.simpleName}")
+        } catch (e: VirtualMachineError) {
             debugLog("adblock task failed ${e.javaClass.simpleName}")
         }
         if (done != null) main.post(done)
@@ -244,11 +272,17 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
 
     /** 목록 하나를 받는다. 새 글을 받았으면 true. 길이 아직 없으면 연결을 열지 않고 '프록시가 준비되지 않았습니다'(아래 catch — NetErrors). */
     private fun fetch(list: FilterList): Boolean {
+        if (!isListUrl(list.url)) {
+            // 앞 판에서 http 로 더한 목록 — 받지 않는다(엔진에도 넣지 않는다 — rebuildEngine). 빼고 https 주소로 다시 더하면 된다.
+            list.error = ERR_NOT_HTTPS
+            return false
+        }
         val route = network.httpRoute()
         list.lastCheck = System.currentTimeMillis()
         val f = file(list)
         return try {
-            HttpFetcher(route).get(
+            // https 가 아닌 홉(넘겨주기 포함)으로는 가지 않는다 — 목록은 이 기기의 모든 쪽에 걸리는 규칙이다(중간에서 바꿔 치면 쪽을 막거나 숨긴다).
+            HttpFetcher(route, httpsOnly = true).get(
                 list.url,
                 headersFor = {
                     buildMap {
@@ -322,25 +356,182 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         }
     }
 
+    /**
+     * 켠 목록으로 엔진을 짓는다. **목록 하나가 메모리를 다 써도 앱이 죽지 않게**:
+     * - 읽다 메모리가 모자라면(`OutOfMemoryError`) 한 번은 그대로 다시 읽는다(다른 스레드가 잠깐 많이 쥐었을 수 있다). 또 모자라면 이 목록 탓인지
+     *   앞서 읽어 쥔 목록 탓인지 모르므로 [culprit] 이 고른 하나(사용자가 더한 목록 가운데 규칙이 가장 많은 것부터 — [ParsedList.weight])를 끄고
+     *   까닭을 그 목록의 실패 글에 적는다. 앞서 읽은 것을 껐으면 놓고 이 목록을 다시 읽는다. 다 읽은 뒤 엔진을 짓다 모자라도 같다.
+     * - 그 밖의 것(런타임 예외·`StackOverflowError`)은 같은 글이면 또 그러므로 읽던 그 목록을 끈다.
+     * - 메모리 부족은 짓는 일꾼이 아닌 스레드(메인·WebView)에서 나 프로세스가 죽을 수도 있다 — 지을 때 무엇을 짓는지 적어 두고([K_BUILDING],
+     *   동기로) 끝나면 지운다. 다음 프로세스가 앞 프로세스의 끝을 보고 판단한다([interruptedBuild]).
+     * 끈 것은 그 자리에서 동기로 적는다([turnOff]) — 다음 목록을 읽다 죽어도 남게(사용자가 다시 켜면 다시 해 본다).
+     */
     private fun rebuildEngine() {
-        val parsed = ArrayList<ParsedList>()
-        for (list in lists) {
+        interruptedBuild()
+        val parsed = ArrayList<Parsed>()
+        val queue = ArrayDeque(lists.filter { it.enabled })
+        var retry = true
+        while (queue.isNotEmpty()) {
+            val list = queue.removeFirst()
             if (!list.enabled) continue
+            if (!isListUrl(list.url)) {
+                list.error = ERR_NOT_HTTPS
+                continue
+            }
             val f = file(list)
             if (!f.exists()) continue
+            val seen = list.toggles
+            markBuilding(list.id)
             val p = try {
                 FilterParser.parse(f.readText())
             } catch (e: IOException) {
                 list.error = e.message
                 continue
+            } catch (e: OutOfMemoryError) {
+                // 읽던 것은 버려져 메모리가 돌아온다. 한 번은 그대로 다시.
+                if (retry) {
+                    retry = false
+                    queue.addFirst(list)
+                    continue
+                }
+                retry = true
+                val pool = parsed.map { it.list to it.seen } + (list to seen)
+                val k = culprit(parsed.map { Candidate(it.list.builtin, it.parsed.weight) } + Candidate(list.builtin, estimate(list)))
+                val (victim, victimSeen) = pool[k]
+                turnOff(victim, victimSeen, ERR_TOO_HEAVY, e)
+                if (victim !== list) {
+                    parsed.removeAll { it.list === victim }
+                    queue.addFirst(list)
+                }
+                continue
+            } catch (e: Throwable) {
+                // 스택이 모자랐거나 뜻밖의 것 — 같은 글이면 또 그런다. 읽던 이 목록 탓이다.
+                turnOff(list, seen, ERR_UNREADABLE, e)
+                continue
             }
+            retry = true
             list.ruleCount = p.network.size + p.cosmetic.size
-            parsed += p
+            parsed += Parsed(list, p, seen)
         }
         // 걸음 예산을 넘어 꺼진 정규식 규칙 — 디버그 기록에 규칙의 앞부분만(주소는 싣지 않는다). 요청 스레드에서 불린다.
-        val built = if (parsed.isEmpty()) null else AdBlocker(parsed) { rule -> debugLog("adblock regex off ${ListRegex.preview(rule.text)}") }
+        val onRegexOff = { rule: NetworkRule -> debugLog("adblock regex off ${ListRegex.preview(rule.text)}") }
+        // 요청 하나의 정규식 걸음 합이 상한에 닿은 수(1·2·4… 번째에만).
+        val onCapHit = { n: Long -> debugLog("adblock regex cap hit $n") }
+        var built: AdBlocker? = null
+        markBuilding(BUILDING_ENGINE)
+        retry = true
+        while (parsed.isNotEmpty()) {
+            built = try {
+                AdBlocker(parsed.map { it.parsed }, onRegexOff, onCapHit)
+            } catch (e: Throwable) {
+                if (e is OutOfMemoryError && retry) {
+                    retry = false
+                    continue
+                }
+                retry = true
+                val k = culprit(parsed.map { Candidate(it.list.builtin, it.parsed.weight) })
+                turnOff(parsed[k].list, parsed[k].seen, if (e is OutOfMemoryError) ERR_TOO_HEAVY else ERR_UNREADABLE, e)
+                parsed.removeAt(k)
+                continue
+            }
+            break
+        }
         engine = built
+        markBuilding(null)
         debugLog("adblock ready ${built?.networkRuleCount ?: 0} ${built?.cosmeticRuleCount ?: 0}")
+    }
+
+    /**
+     * 아직 읽지 못한 목록의 무게 어림 — 주석·빈 줄이 아닌 줄 수. 한 줄씩 세어 메모리를 쥐지 않지만, 메모리가 모자란 자리에서 부르므로 무엇이
+     * 던져도(`OutOfMemoryError` 포함) 앞서 센 규칙 수로 대신한다 — 여기서 던지면 짓기 밖으로 나가 엔진이 없는 채로 남는다.
+     */
+    private fun estimate(list: FilterList): Long = try {
+        file(list).useLines { lines -> lines.count { it.isNotBlank() && !it.startsWith("!") }.toLong() }
+    } catch (e: Throwable) {
+        list.ruleCount.toLong()
+    }
+
+    /**
+     * 짓는 것을 적는다 — 목록 id, 엔진([BUILDING_ENGINE]), 다 지었으면 null(표시와 잇달아 센 횟수를 지운다). 프로세스가 죽어도 남도록 동기로(일꾼
+     * 스레드라 기다려도 된다). 적지 못하면(저장 공간 따위) 앞서 적은 표시가 남아 엉뚱한 목록을 탓하지 않게 표시를 지워 보고, 표시 없이 잇는다.
+     */
+    private fun markBuilding(what: String?) {
+        val e = prefs.edit()
+        if (what == null) {
+            e.remove(K_BUILDING).remove(K_BUILDING_AT).remove(K_BUILDING_PID).remove(K_BUILD_STRIKES)
+        } else {
+            e.putString(K_BUILDING, what).putLong(K_BUILDING_AT, System.currentTimeMillis()).putInt(K_BUILDING_PID, Process.myPid())
+        }
+        if (!e.commit() && what != null) {
+            prefs.edit().remove(K_BUILDING).remove(K_BUILDING_AT).remove(K_BUILDING_PID).commit()
+            debugLog("adblock building mark failed")
+        }
+    }
+
+    /**
+     * 앞 프로세스가 엔진을 짓다 끝내지 못했는가. 표시를 적은 **그** 프로세스(pid)가 **크래시로** 끝났을 때만 센다([crashedWhileBuilding] — 잡히지
+     * 않은 `OutOfMemoryError` 는 자바 크래시로 온다). 사용자가 밀어 닫았거나 시스템이 메모리를 거두려 죽인 것 따위는 목록 탓이 아니다 — 표시만
+     * 지운다. 광고 차단을 부르지 않은 프로세스(내려받기 알림 따위 — 이 서비스는 처음 쓸 때 짓는다)가 사이에 끼어도 그것의 끝을 보지 않는다.
+     * [BUILD_STRIKES] 번 잇달아 세면 그때 짓던 목록을 끈다 — **사용자가 더한 목록만**. 들어 있는 목록이었거나, 엔진 짓기였는데 사용자가 더한 목록이
+     * 없으면 아무것도 끄지 않고 실패 글만 남긴다(들어 있는 목록을 이 어림으로 끄지 않는다). 끈 것을 적은 **뒤에** 표시를 지운다.
+     */
+    private fun interruptedBuild() {
+        val what = prefs.getString(K_BUILDING, null) ?: return
+        val since = prefs.getLong(K_BUILDING_AT, 0L)
+        val pid = prefs.getInt(K_BUILDING_PID, 0)
+        if (!crashedWhileBuilding(pastExits(pid), pid, app.applicationInfo.processName, since)) {
+            prefs.edit().remove(K_BUILDING).remove(K_BUILDING_AT).remove(K_BUILDING_PID).remove(K_BUILD_STRIKES).commit()
+            return
+        }
+        val strikes = prefs.getInt(K_BUILD_STRIKES, 0) + 1
+        if (strikes < BUILD_STRIKES) {
+            prefs.edit().putInt(K_BUILD_STRIKES, strikes).commit()
+            return
+        }
+        val enabled = lists.filter { it.enabled && isListUrl(it.url) && file(it).exists() }
+        val target = if (what == BUILDING_ENGINE) {
+            val custom = enabled.filter { !it.builtin }
+            custom.takeIf { it.isNotEmpty() }?.let { it[culprit(it.map { l -> Candidate(false, estimate(l)) })] }
+        } else {
+            enabled.firstOrNull { it.id == what && !it.builtin }
+        }
+        if (target != null) {
+            turnOff(target, target.toggles, ERR_CRASHED_OFF, null)
+        } else {
+            val shown = if (what == BUILDING_ENGINE) enabled else enabled.filter { it.id == what }
+            synchronized(stateLock) { shown.forEach { it.error = ERR_CRASHED } }
+            saveLists(sync = true)
+        }
+        prefs.edit().remove(K_BUILDING).remove(K_BUILDING_AT).remove(K_BUILDING_PID).remove(K_BUILD_STRIKES).commit()
+    }
+
+    /** 그 pid 였던 이 앱의 지난 프로세스가 끝난 까닭(시스템의 고리 버퍼에 남은 것) — 묻지 못하거나 pid 를 모르면 빈 목록(세지 않는다). */
+    private fun pastExits(pid: Int): List<PastExit> = if (pid <= 0) {
+        emptyList()
+    } else {
+        try {
+            app.getSystemService(ActivityManager::class.java)
+                ?.getHistoricalProcessExitReasons(null, pid, 0)
+                ?.map { PastExit(it.pid, it.processName, it.timestamp, it.reason) }
+                .orEmpty()
+        } catch (e: RuntimeException) {
+            emptyList()
+        }
+    }
+
+    /**
+     * 목록 하나를 끈다 — 엔진에 넣지 못했다([reason] 은 실패 글, [e] 는 디버그 기록에 이름만 — 앞 프로세스가 짓다 죽은 것이면 null). [seen] 은 일꾼이
+     * 그 목록을 볼 때의 [FilterList.toggles] — 그 사이 사용자가 켜거나 껐으면 그 뜻을 따라 끄지 않는다(바뀐 것은 그 일감이 다시 짓는다). 끄면
+     * 바로 동기로 적는다 — 다음 목록을 읽다 프로세스가 죽어도 남게.
+     */
+    private fun turnOff(list: FilterList, seen: Int, reason: String, e: Throwable?) {
+        synchronized(stateLock) {
+            if (list.toggles != seen) return
+            list.enabled = false
+            list.error = reason
+        }
+        saveLists(sync = true)
+        debugLog("adblock list ${list.id} off ${e?.javaClass?.simpleName ?: "interrupted"}")
     }
 
     private fun file(list: FilterList) = File(dir, "${list.id}.txt")
@@ -400,8 +591,9 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         return all
     }
 
+    /** 목록을 적는다 — [sync] 면 디스크에 닿을 때까지 기다리고 그 성패를 돌려준다(일꾼에서만). */
     @Synchronized
-    private fun saveLists() {
+    private fun saveLists(sync: Boolean = false): Boolean {
         val array = JSONArray()
         for (l in lists.toList()) {
             array.put(
@@ -412,7 +604,10 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
                     .put("error", l.error ?: ""),
             )
         }
-        prefs.edit().putString(K_LISTS, array.toString()).apply()
+        val e = prefs.edit().putString(K_LISTS, array.toString())
+        if (sync) return e.commit()
+        e.apply()
+        return true
     }
 
     private fun debugLog(message: String) {
@@ -425,6 +620,14 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         private const val K_LISTS = "lists"
         private const val K_ALLOWED = "allowed_sites"
         private const val K_DEFAULTS_V2 = "defaults_v2"
+        private const val K_BUILDING = "building"
+        private const val K_BUILDING_AT = "building_at"
+        private const val K_BUILDING_PID = "building_pid"
+        private const val K_BUILD_STRIKES = "building_strikes"
+        private const val BUILDING_ENGINE = "#engine"
+
+        /** 짓다 크래시로 끝난 것을 이만큼 잇달아 보면 그 목록을 끈다([interruptedBuild] — 한 번은 목록과 무관한 크래시일 수 있다). */
+        private const val BUILD_STRIKES = 2
         private const val JOB_ID = 4201
         private const val DAY_MS = 24 * 60 * 60 * 1000L
         const val DEFAULT_EXPIRES_MS = 4 * DAY_MS
@@ -434,6 +637,38 @@ class AdBlockService(context: Context, private val network: NetworkPath) {
         private const val RETRY_GAP_MS = 60_000L
         const val ERR_NOT_A_LIST = "광고 목록이 아닙니다"
         const val ERR_NOT_FETCHED = "받지 못했습니다"
+        const val ERR_TOO_HEAVY = "목록이 너무 커서 읽지 못해 껐습니다"
+        const val ERR_UNREADABLE = "목록을 읽다 오류가 나 껐습니다"
+        const val ERR_CRASHED_OFF = "읽는 동안 앱이 잇달아 멈춰 껐습니다"
+        const val ERR_CRASHED = "읽는 동안 앱이 잇달아 멈췄습니다"
+
+        /** 엔진을 짓다 생긴 실패 글 — 사용자가 다시 켜면 지운다. */
+        private val BUILD_ERRORS = setOf(ERR_TOO_HEAVY, ERR_UNREADABLE, ERR_CRASHED_OFF, ERR_CRASHED)
+        const val ERR_NOT_HTTPS = "https 주소가 아니라 받지 않습니다 — 빼고 https 주소로 다시 더하세요"
+
+        /** 목록으로 받는 주소인가 — https 만(목록은 모든 쪽에 걸리는 규칙이라 평문으로 받으면 중간에서 바꿔 칠 수 있다). */
+        internal fun isListUrl(url: String): Boolean = url.startsWith("https://", ignoreCase = true) && url.length > "https://".length
+
+        /**
+         * 엔진을 짓다 메모리가 모자랐을 때 끌 목록 — 사용자가 더한 목록 가운데 가장 무거운 것(규칙 수 + 정규식 명령 수), 없으면 들어 있는 목록
+         * 가운데 가장 무거운 것. 들어 있는 넷은 함께 지어도 수십 MB 라 사용자가 더한 목록이 먼저 의심스럽다. [lists] 는 비어 있지 않다.
+         */
+        internal fun culprit(lists: List<Candidate>): Int {
+            val custom = lists.indices.filter { !lists[it].builtin }
+            val pool = custom.ifEmpty { lists.indices.toList() }
+            return pool.maxBy { lists[it].weight }
+        }
+
+        /**
+         * 표시를 적은 프로세스([pid] — 이 앱의 주 프로세스 [process])가 [since](표시를 적은 때 — 벽시계 ms) 뒤에 크래시로 끝났는가. 주 프로세스는
+         * 한 번에 하나라 그 프로세스의 끝은 하나다 — 그 뒤에 뜬 다른 프로세스의 끝을 보지 않게 pid 로 맞춘다(pid 가 다시 쓰여도 [since] 와 이름이
+         * 거른다). 자바 크래시(잡히지 않은 예외 — `OutOfMemoryError` 가 여기다)와 네이티브 크래시만 센다. `REASON_SIGNALED` 는 세지 않는다 —
+         * 낮은 메모리 킬러를 따로 알리지 못하는 기기의 것과 가를 수 없다. 기록이 없으면 세지 않는다.
+         */
+        internal fun crashedWhileBuilding(exits: List<PastExit>, pid: Int, process: String, since: Long): Boolean {
+            val exit = exits.filter { it.pid == pid && it.process == process && it.timestamp >= since }.minByOrNull { it.timestamp } ?: return false
+            return exit.reason == ApplicationExitInfo.REASON_CRASH || exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+        }
 
         /**
          * 요청 머리에 실어도 되는 값인가 — 제어 글자(U+0000–001F·U+007F)가 들었으면 null. 안드로이드의 `setRequestProperty` 는 그런 값에

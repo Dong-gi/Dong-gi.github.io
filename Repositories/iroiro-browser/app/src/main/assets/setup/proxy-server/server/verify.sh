@@ -2,9 +2,13 @@
 #
 # verify.sh — 구성된 프록시를 서버에서 자체 점검한다.
 #
-#   sudo bash verify.sh [--password '...']
+#   sudo bash verify.sh [--ask-password | --password-file <파일|->]
 #
 # 비밀번호를 주지 않으면 인증이 필요한 항목은 건너뛰고 도달성/인증서만 검사한다.
+# 비밀번호는 명령줄 인자로 받지 않는다(프로세스 목록·셸 기록·sudo 기록에 남는다).
+#   --ask-password    터미널에서 묻는다(화면에 찍히지 않는다)
+#   --password-file   그 파일의 첫 줄('-' 이면 표준 입력의 첫 줄) — cron 등 비대화형
+# curl 에도 계정을 argv 가 아니라 표준 입력의 설정(-K -)으로 넘긴다.
 #
 # Let's Encrypt 는 만료 알림 메일을 보내지 않는다(2025-06-04 종료). 이 스크립트를
 # cron 에 걸어두면 FAIL 시 종료코드 1 이므로 cron 이 메일을 보낸다:
@@ -39,12 +43,56 @@ skip() { printf '%s[SKIP]%s %s\n' "$C_WARN" "$C_OFF" "$*"; SKIP=$((SKIP+1)); }
 head2(){ printf '\n--- %s ---\n' "$*"; }
 
 PROXY_PASSWORD=""
+PASSWORD_SOURCE=""
+PASSWORD_FILE=""
+usage_error() { echo "$*" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --password) PROXY_PASSWORD="${2:-}"; shift 2 ;;
-        *) echo "알 수 없는 옵션: $1" >&2; exit 2 ;;
+        --ask-password)
+            [[ -z "$PASSWORD_SOURCE" ]] || usage_error "--ask-password 와 --password-file 은 하나만 쓴다"
+            PASSWORD_SOURCE="ask"; shift ;;
+        --password-file)
+            [[ -z "$PASSWORD_SOURCE" ]] || usage_error "--ask-password 와 --password-file 은 하나만 쓴다"
+            [[ $# -ge 2 ]] || usage_error "--password-file 값 누락 (파일 경로 또는 -)"
+            PASSWORD_SOURCE="file"; PASSWORD_FILE="$2"; shift 2 ;;
+        # 값을 받으면 이미 argv·셸 기록에 남은 뒤다. 쓰지 않고 멈춘다(값을 화면에 다시 찍지 않는다).
+        --password|--password=*)
+            usage_error "비밀번호를 명령줄 인자로 받지 않는다(프로세스 목록·셸 기록·sudo 기록에 남는다). --ask-password 나 --password-file 을 쓴다." ;;
+        *) usage_error "알 수 없는 옵션: $1" ;;
     esac
 done
+
+# 비밀번호를 읽는다. 비밀번호를 만지는 함수는 첫 줄에서 xtrace 를 끈다(bash -x 로 돌려도 값이
+# 찍히지 않게 — `local -` 가 함수가 끝날 때 되돌린다, bash 4.4+). 본문은 HAVE_PASSWORD 만 본다.
+HAVE_PASSWORD=0
+read_password() {
+    local -; set +x
+    case "$PASSWORD_SOURCE" in
+        ask)
+            [[ -t 0 ]] || usage_error "--ask-password 는 터미널에서만 쓴다. 비대화형이면 --password-file 을 쓴다."
+            IFS= read -rsp "프록시 비밀번호: " PROXY_PASSWORD || usage_error "비밀번호를 읽지 못했다"
+            printf '\n' >&2
+            ;;
+        file)
+            if [[ "$PASSWORD_FILE" == "-" ]]; then
+                IFS= read -r PROXY_PASSWORD || [[ -n "$PROXY_PASSWORD" ]] \
+                    || usage_error "표준 입력에서 비밀번호를 읽지 못했다"
+            else
+                # 일반 파일이 아니어도(/dev/fd/N 등) 읽을 수 있으면 받는다.
+                [[ -e "$PASSWORD_FILE" ]] || usage_error "비밀번호 파일이 없다: $PASSWORD_FILE"
+                [[ ! -d "$PASSWORD_FILE" ]] || usage_error "비밀번호 파일 자리에 폴더가 있다: $PASSWORD_FILE"
+                [[ -r "$PASSWORD_FILE" ]] || usage_error "비밀번호 파일을 읽을 권한이 없다: $PASSWORD_FILE"
+                IFS= read -r PROXY_PASSWORD < "$PASSWORD_FILE" || [[ -n "$PROXY_PASSWORD" ]] \
+                    || usage_error "비밀번호 파일의 첫 줄이 비었다: $PASSWORD_FILE"
+            fi
+            PROXY_PASSWORD="${PROXY_PASSWORD%$'\r'}"
+            ;;
+        *) return 0 ;;
+    esac
+    [[ -n "$PROXY_PASSWORD" ]] || usage_error "비밀번호가 비었다"
+    HAVE_PASSWORD=1
+}
+read_password
 
 [[ -r "$STATE_FILE" ]] || { echo "상태 파일이 없다: $STATE_FILE (setup-squid.sh 를 먼저 실행)" >&2; exit 1; }
 # shellcheck disable=SC1090
@@ -168,21 +216,40 @@ head2 "6. 프록시 동작"
 #=============================================================================
 readonly PROXY_URL="https://${DOMAIN}:${PROXY_PORT}"
 
-if [[ -z "$PROXY_PASSWORD" ]]; then
-    skip "--password 미지정 → 인증 통과 검사 생략"
-else
-    # 6-1. 인증 없이 접근하면 거부돼야 한다 (오픈 프록시 방지).
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
-            -x "$PROXY_URL" "http://example.com" 2>/dev/null)"
-    if [[ "$code" == "407" ]]; then
-        pass "인증 없는 요청을 407 로 거부 (정상)"
-    else
-        fail "인증 없는 요청에 HTTP ${code} 응답 — 오픈 프록시 위험, http_access 확인"
-    fi
+# 프록시 계정을 curl 의 설정으로 표준 입력에 넘긴다 — --proxy-user 는 argv 에 실린다.
+# 설정의 따옴표 글 안에서는 \ 와 " 를 역슬래시로 가린다. printf 는 셸 내장이다.
+curl_with_auth() {
+    local -; set +x
+    local user="${PROXY_USER//\\/\\\\}" pass="${PROXY_PASSWORD//\\/\\\\}"
+    user="${user//\"/\\\"}"
+    pass="${pass//\"/\\\"}"
+    printf 'proxy-user = "%s:%s"\n' "$user" "$pass" | curl -K - "$@"
+}
 
+# 6-0. 관리 페이지(cache manager)는 인증과 상관없이 아무에게도 열리지 않아야 한다.
+#      stunnel 모드에서는 손님이 모두 127.0.0.1 로 보여, 출발지 기준 허용이 남아 있으면 열린다.
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+        -x "$PROXY_URL" "http://example.com/squid-internal-mgr/menu" 2>/dev/null)"
+if [[ "$code" == "403" ]]; then
+    pass "관리 페이지 요청을 403 으로 거부 (정상)"
+else
+    fail "관리 페이지 요청에 HTTP ${code} 응답 — squid.conf 의 'http_access deny manager' 와 그 앞의 allow 줄 확인"
+fi
+
+# 6-1. 인증 없이 접근하면 거부돼야 한다 (오픈 프록시 방지). 비밀번호 없이도 돈다(cron).
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+        -x "$PROXY_URL" "http://example.com" 2>/dev/null)"
+if [[ "$code" == "407" ]]; then
+    pass "인증 없는 요청을 407 로 거부 (정상)"
+else
+    fail "인증 없는 요청에 HTTP ${code} 응답 — 오픈 프록시 위험, http_access 확인"
+fi
+
+if (( ! HAVE_PASSWORD )); then
+    skip "비밀번호 미지정(--ask-password·--password-file) → 인증 통과 검사 생략"
+else
     # 6-2. 인증 후 CONNECT 터널 (HTTPS 목적지)
-    trace="$(curl -s --max-time 25 -x "$PROXY_URL" \
-             --proxy-user "${PROXY_USER}:${PROXY_PASSWORD}" \
+    trace="$(curl_with_auth -s --max-time 25 -x "$PROXY_URL" \
              "$TRACE_URL" 2>/dev/null)"
     if [[ -n "$trace" ]]; then
         egress_ip="$(sed -n 's/^ip=//p' <<<"$trace")"
@@ -193,14 +260,37 @@ else
     fi
 
     # 6-3. 절대 URI 포워딩 (평문 HTTP 목적지)
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -x "$PROXY_URL" \
-            --proxy-user "${PROXY_USER}:${PROXY_PASSWORD}" \
+    code="$(curl_with_auth -s -o /dev/null -w '%{http_code}' --max-time 20 -x "$PROXY_URL" \
             "http://example.com" 2>/dev/null)"
     if [[ "$code" == "200" ]]; then
         pass "평문 HTTP 포워딩 성공"
     else
         fail "평문 HTTP 포워딩 실패 (HTTP ${code})"
     fi
+
+    # 6-4. 인증된 손님도 서버 자신(루프백·인터페이스 주소)과 링크 로컬(클라우드 메타데이터)에는
+    #      닿지 못해야 한다. 인터페이스 주소는 hostname -I 의 첫 주소(OCI 면 VNIC 의 사설 주소).
+    targets=("http://127.0.0.1:${PROXY_PORT}/" "http://169.254.169.254/")
+    self_addr="$(hostname -I 2>/dev/null || true)"
+    self_addr="${self_addr%% *}"
+    self_addr="${self_addr//[$'\t\n ']/}"
+    if [[ "$self_addr" =~ ^[0-9.]+$ ]]; then
+        targets+=("http://${self_addr}:${PROXY_PORT}/")
+    elif [[ "$self_addr" =~ ^[0-9A-Fa-f:]+$ ]]; then
+        targets+=("http://[${self_addr}]:${PROXY_PORT}/")
+    else
+        skip "이 서버의 인터페이스 주소를 알지 못해(hostname -I) 그 주소로 가는 검사 생략"
+    fi
+    for target in "${targets[@]}"; do
+        # --globoff: IPv6 주소의 [] 를 curl 의 주소 묶음 문법으로 읽지 않게.
+        code="$(curl_with_auth -s --globoff -o /dev/null -w '%{http_code}' --max-time 20 -x "$PROXY_URL" \
+                "$target" 2>/dev/null)"
+        if [[ "$code" == "403" ]]; then
+            pass "${target} 로 가는 요청을 403 으로 거부 (정상)"
+        else
+            fail "${target} 로 가는 요청에 HTTP ${code} 응답 — squid.conf 의 'deny to_localhost'·'to_metadata'·'to_private'·'to_self' 확인"
+        fi
+    done
 fi
 
 #=============================================================================

@@ -49,6 +49,34 @@ class Tab(val id: Long, var webView: WebView?) {
      */
     var failedUrl: String? = null
 
+    /**
+     * 사용자가 시작한 주 틀 이동 사슬의 표 — 누른 이동·사용자가 연 주소(주소창·북마크·기록·새 탭에서 열기·알림의 '원래 페이지 열기' — `userLoad`)·
+     * 누른 팝업이 연 때(`SystemClock.elapsedRealtime`, 0 이면 없다). 그 사슬의 넘겨주기만 다른 앱으로 열지 묻는다([ExternalLinks.mayAsk]). 표가 없거나
+     * 지났을 때의 누르지 않은 새 이동이 끊는다([ExternalLinks.chainStep]). 메인 스레드.
+     */
+    var userNavAt: Long = 0
+
+    /** 그 사슬을 시작한 곳의 호스트(누른 쪽·친 주소) — '다른 앱으로 열까요?' 의 제목에. */
+    var userNavHost: String = ""
+
+    /**
+     * 마지막으로 시작한 주 문서 이동(androidx.webkit `Navigation` — 같은 객체로 견준다). 커밋되지 않고 끝난 이동이 그새 시작한 다음 이동의
+     * 주소([mainUrl]·[redirectUrl] — 같은 주소로 다시 간 것이라도)를 지우지 않게. 메인 스레드.
+     */
+    var lastNavigation: Any? = null
+
+    /** 그 사슬이 마지막으로 지난 웹 주소의 호스트 — 다른 앱으로 열지 묻는 창의 제목에 '거쳐 온' 곳으로(시작한 호스트와 다를 때). */
+    var userNavLastHost: String = ""
+
+    /** 뒤에 있을 때 쪽이 청한 내려받기 — 알림 줄은 한 번만 띄우고 마지막 것만 둔다. 그 탭을 고르면 버린다(알림 줄의 단추로 고르면 그때 묻는다). */
+    var pendingDownload: (() -> Unit)? = null
+
+    /** 뒤에 있을 때 사이트의 로그인(401)을 취소했다고 알렸는가 — 그 탭을 고를 때까지 다시 알리지 않는다. */
+    var authNoticed: Boolean = false
+
+    /** 쪽의 JS 대화상자(alert·confirm·prompt·떠나기)를 거듭 띄우는 것을 막는 셈([PageDialogs.JsGate]). 메인 스레드. */
+    val jsDialogs = PageDialogs.JsGate()
+
     /** 접어 둔 탭의 뒤로·앞으로 기록(`WebView.saveState`) — 메모리에만 둔다. 고르면 이것으로 되살린다. */
     var frozen: Bundle? = null
 

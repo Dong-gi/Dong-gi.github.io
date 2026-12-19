@@ -39,6 +39,8 @@ import android.view.ViewConfiguration
 import android.view.animation.AnimationUtils
 import android.view.inputmethod.InputMethodManager
 import android.webkit.HttpAuthHandler
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -62,6 +64,8 @@ import androidx.webkit.NavigationListener
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.io.ByteArrayInputStream
 import java.io.File
 import io.github.donggi.iroirobrowser.AppUserAgent
@@ -225,6 +229,9 @@ class BrowserActivity : Activity(), PageHost {
 
     private val tabs = ArrayList<Tab>()
     private var current: Tab? = null
+
+    /** 떠 있는 '다른 앱으로 열까요?' 창 — 하나만 띄운다([confirmExternal]). */
+    private var externalDialog: AlertDialog? = null
     private var nextTabId = 1L
 
     /** 막대를 미는 동안 들어오는 이웃 탭(없으면 null — 끝이다). 그 탭의 WebView 를 [peek] 에 잠시 빌려 둔다. */
@@ -279,6 +286,9 @@ class BrowserActivity : Activity(), PageHost {
 
     private val main = Handler(Looper.getMainLooper())
     private val saveSession = Runnable { saveSessionNow() }
+
+    /** 쪽이 가진 클래스·id 의 답([PageNames.COLLECT])을 읽는 일꾼 — 큰 답을 메인 스레드에서 풀지 않게. */
+    private val namesWorker: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "web-ad-names").apply { isDaemon = true } }
     private val stateListener = NetworkPath.Listener { render(it) }
     private var builtNight = false
     /**
@@ -520,7 +530,7 @@ class BrowserActivity : Activity(), PageHost {
             reloadAllForNewPath()
         }
         // 내려받기 목록·알림의 '원래 페이지 열기' — 만료된 주소를 다시 고르러 그 페이지를 새 탭에서 연다.
-        DownloadCenter.takePageToOpen()?.let { url -> load(newTab(select = true), url) }
+        DownloadCenter.takePageToOpen()?.let { url -> userLoad(newTab(select = true), url) }
         // 뒤에 있던 동안 쪽의 다시 알림이 늦었을 수 있다 — 지금 탭의 틀들에 재생 중인 것을 다시 묻는다.
         current?.bridge?.askPlaying()
         updateScreenOn()
@@ -704,6 +714,7 @@ class BrowserActivity : Activity(), PageHost {
 
     override fun onDestroy() {
         main.removeCallbacks(saveSession)
+        namesWorker.shutdownNow()
         main.removeCallbacks(captureTick)
         main.removeCallbacks(screenCheck)
         main.removeCallbacks(autoHide)
@@ -881,7 +892,7 @@ class BrowserActivity : Activity(), PageHost {
         }
         reload = Ui.iconButton(this, R.drawable.ic_reload, getString(R.string.reload)) {
             val tab = current ?: return@iconButton
-            if (tab.loading) tab.webView?.stopLoading() else reloadTab(tab)
+            if (tab.loading) tab.webView?.stopLoading() else userReload(tab)
         }
         tabsButton = TextView(this).apply {
             textSize = 13f
@@ -1086,7 +1097,7 @@ class BrowserActivity : Activity(), PageHost {
         override fun onRefresh() {
             val tab = current ?: return
             trace("pull refresh tab=${tab.id}")
-            reloadTab(tab)
+            userReload(tab)
         }
     }
 
@@ -1104,7 +1115,7 @@ class BrowserActivity : Activity(), PageHost {
                 return
             }
             // 덮개가 있는 탭의 새로 고침은 다시 시도다([reloadTab]).
-            reloadTab(tab)
+            userReload(tab)
         }
 
         override fun showStatus() = this@BrowserActivity.showStatus()
@@ -2233,10 +2244,9 @@ class BrowserActivity : Activity(), PageHost {
     private fun saveSessionNow() {
         main.removeCallbacks(saveSession)
         val saved = tabs.map { t ->
-            val url = t.committedUrl.ifEmpty { t.url }
-            // data: 는 수십 MB 일 수 있고 about:blank 는 빈 탭이다.
-            val keep = url.takeIf { it.length <= MAX_SAVED_URL && !it.startsWith("data:", true) && it != "about:blank" } ?: ""
-            SessionStore.Saved(keep, t.title, t.desktop)
+            // http(s) 만 남긴다(SessionStore.savable) — data: 는 수십 MB 일 수 있고 about:blank 는 빈 탭, javascript:·blob: 은 되살리면 빈 탭에서
+            // 스크립트를 돌리거나 열리지 않는다.
+            SessionStore.Saved(SessionStore.savable(t.committedUrl.ifEmpty { t.url }), t.title, t.desktop)
         }
         session.save(SessionStore.Session(saved, tabs.indexOf(current).coerceAtLeast(0)))
     }
@@ -2330,6 +2340,7 @@ class BrowserActivity : Activity(), PageHost {
                     if (navigation.isSameDocument) return
                     origins[navigation] = navigation.url
                     tab.redirectUrl = null
+                    tab.lastNavigation = navigation
                 }
 
                 override fun onNavigationRedirected(navigation: Navigation) {
@@ -2343,6 +2354,14 @@ class BrowserActivity : Activity(), PageHost {
                     val committed = navigation.didCommit()
                     tab.abortedUrl = if (committed) null else navigation.url
                     tab.abortedFrom = if (committed) null else from
+                    // 커밋되지 않고 끝난 주 문서 이동(첨부·204·멈춤·다른 앱에 넘긴 고리)의 처음 주소와 넘겨받은 주소는 이제 주 문서가 아니다 — 남겨 두면
+                    // 그 사이트의 하위 자원이 로그인을 물을 수 있었다([askSiteLogin]). 그 이동의 오류(인증서 — [onSslError])는 이보다 먼저 온다. 그새
+                    // 다음 이동이 시작했으면(같은 주소로 다시 간 것이라도 — 이동 객체로 견준다) 그 값은 지우지 않는다.
+                    if (!committed && tab.lastNavigation === navigation) {
+                        if (tab.mainUrl == from || tab.mainUrl == navigation.url) tab.mainUrl = ""
+                        if (tab.redirectUrl == navigation.url) tab.redirectUrl = null
+                    }
+                    if (tab.lastNavigation === navigation) tab.lastNavigation = null
                 }
             })
         }
@@ -2373,6 +2392,9 @@ class BrowserActivity : Activity(), PageHost {
             endAddressEditing()
         }
         val leaving = current
+        // 이 탭을 고른다 — 뒤에 있을 때 미뤄 둔 내려받기는 버리고(창이 저절로 뜨지 않게 — 알림 줄의 단추는 고르기 전에 가져간다), 로그인 알림은 다시 할 수 있게.
+        tab.pendingDownload = null
+        tab.authNoticed = false
         leaving?.webView?.let {
             when {
                 // 같은 탭을 다시 골랐다(탭 목록에서 지금 탭·화면을 다시 지음) — 멈추지 않는다. 자리는 아래에서 맞춘다.
@@ -2693,7 +2715,8 @@ class BrowserActivity : Activity(), PageHost {
 
     private fun linkItems(menu: ContextMenu, tab: Tab, url: String) {
         menu.setHeaderTitle(url.take(MENU_TITLE_MAX))
-        if (ExternalLinks.isWebScheme(Uri.parse(url))) {
+        // 새 탭에서 열기·받기·갤러리는 http(s) 고리에만 — javascript:·data:·blob: 고리를 새 탭에 열지 않는다(ExternalLinks.opensInNewTab).
+        if (ExternalLinks.opensInNewTab(url)) {
             menu.add(R.string.open_in_new_tab).setOnMenuItemClickListener {
                 openInNewTab(tab, url)
                 true
@@ -2723,7 +2746,7 @@ class BrowserActivity : Activity(), PageHost {
 
     private fun imageItems(menu: ContextMenu, tab: Tab, src: String) {
         if (menu.size() == 0) menu.setHeaderTitle(src.take(MENU_TITLE_MAX))
-        val web = ExternalLinks.isWebScheme(Uri.parse(src))
+        val web = ExternalLinks.opensInNewTab(src)
         if (web || src.startsWith("data:", ignoreCase = true)) {
             menu.add(R.string.download_image).setOnMenuItemClickListener {
                 downloadImage(tab, src)
@@ -2745,7 +2768,7 @@ class BrowserActivity : Activity(), PageHost {
     private fun openInNewTab(opener: Tab, url: String) {
         val tab = newTab(select = true, opener = opener)
         trace("new tab=${tab.id} $url")
-        load(tab, url)
+        userLoad(tab, url)
     }
 
     /**
@@ -2838,7 +2861,7 @@ class BrowserActivity : Activity(), PageHost {
             // 지금 쪽의 주소로 되돌린다.
             endAddressEditing()
             showUrl()
-            askExternal(target.uri)
+            confirmExternal(null, target.uri)
             return
         }
         val url = Omnibox.resolve(input) ?: return
@@ -2849,8 +2872,32 @@ class BrowserActivity : Activity(), PageHost {
     private fun navigateTo(url: String, typed: Boolean) {
         val tab = current ?: newTab(select = true)
         tab.typedNavigation = typed
-        load(tab, url)
+        userLoad(tab, url)
         endAddressEditing()
+    }
+
+    /**
+     * 사용자가 고른 주소를 [tab] 에 연다(주소창·시작 화면·북마크·방문 기록·새 탭에서 열기·알림의 '원래 페이지 열기') — 사용자가 시작한 사슬의 표를
+     * 적어(그 넘겨주기가 다른 앱 고리면 묻는다 — [ExternalLinks.mayAsk], 북마크한 앱 링크의 https → 302 → `intent:` 처럼) 그 탭에서 사용자가 고른
+     * JS 대화상자 막기를 푼다([PageDialogs.JsGate.userNavigated]). 쪽이 연 이동·세션 되살리기·대신 열 주소는 [load] 를 그대로 부른다.
+     */
+    private fun userLoad(tab: Tab, url: String) {
+        markUserNavigation(tab, url)
+        load(tab, url)
+    }
+
+    /** 사용자가 고른 새로 고침·다시 시도(막대의 단추·당겨서 새로 고침·덮개의 '다시 시도') — [userLoad] 와 같게 표를 적는다. */
+    private fun userReload(tab: Tab) {
+        markUserNavigation(tab, tab.error?.url ?: tab.committedUrl.ifEmpty { tab.url })
+        reloadTab(tab)
+    }
+
+    /** 사용자가 시작한 이동의 표 — 다른 앱으로 열기의 사슬(ExternalLinks.mayAsk)과 JS 대화상자 막기 풀기(JsGate.userNavigated). */
+    private fun markUserNavigation(tab: Tab, url: String) {
+        tab.userNavAt = SystemClock.elapsedRealtime()
+        tab.userNavHost = PageDialogs.hostOf(url)
+        tab.userNavLastHost = ""
+        tab.jsDialogs.userNavigated()
     }
 
     private fun load(tab: Tab, url: String) {
@@ -3265,21 +3312,37 @@ class BrowserActivity : Activity(), PageHost {
         val page = tab.adPage ?: return
         if (page.noCosmetic || page.noGenericCosmetic) return
         val view = tab.webView ?: return
-        view.evaluateJavascript(COLLECT_NAMES) { result ->
+        view.evaluateJavascript(PageNames.COLLECT) { result ->
             if (tab.webView !== view || tab.url != url || isDestroyed) return@evaluateJavascript
-            val (classes, ids) = parseNames(result)
-            val newClasses = classes.filter { tab.adKeys.add(".$it") }
-            val newIds = ids.filter { tab.adKeys.add("#$it") }
-            val css = engine.genericCss(page, newClasses, newIds)
-            if (css.isNotEmpty()) view.evaluateJavascript(styleScript(css), null)
-            trace("adblock generic css ${css.count { it == '\n' }} round=$round")
+            // 쪽이 지은 답이다 — 너무 크면 버리고(PageNames.accepts), 읽기는 일꾼에서(큰 JSON 을 메인 스레드에서 풀지 않게).
+            if (!PageNames.accepts(result)) {
+                trace("adblock names dropped ${result?.length}")
+                return@evaluateJavascript
+            }
+            try {
+                namesWorker.execute {
+                    val (classes, ids) = parseNames(result)
+                    main.post {
+                        if (tab.webView !== view || tab.url != url || isDestroyed) return@post
+                        val newClasses = classes.filter { tab.adKeys.add(".$it") }
+                        val newIds = ids.filter { tab.adKeys.add("#$it") }
+                        val css = engine.genericCss(page, newClasses, newIds)
+                        if (css.isNotEmpty()) view.evaluateJavascript(styleScript(css), null)
+                        trace("adblock generic css ${css.count { it == '\n' }} round=$round")
+                    }
+                }
+            } catch (e: java.util.concurrent.RejectedExecutionException) {
+                // 화면이 사라지며 일꾼을 내렸다.
+            }
         }
         if (round < 2) main.postDelayed({ adCollect(tab, url, round + 1) }, if (round == 0) 2_500L else 4_500L)
     }
 
+    /** 일꾼 스레드에서 — 쓸 꼴이 아닌 이름([PageNames.isName])은 버린다(스크립트도 거르지만 쪽의 세계에서 돌아 쪽이 답을 바꿔 칠 수 있다). */
     private fun parseNames(json: String?): Pair<List<String>, List<String>> = try {
         val o = JSONObject(json ?: "{}")
-        fun list(key: String): List<String> = o.optJSONArray(key)?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+        fun list(key: String): List<String> =
+            o.optJSONArray(key)?.let { a -> (0 until a.length()).map { a.optString(it) }.filter(PageNames::isName) } ?: emptyList()
         list("c") to list("i")
     } catch (e: org.json.JSONException) {
         emptyList<String>() to emptyList()
@@ -3450,7 +3513,30 @@ class BrowserActivity : Activity(), PageHost {
         setError(tab, url, PageErrors.Source.Certificate)
     }
 
-    override fun askSiteLogin(host: String, realm: String, handler: HttpAuthHandler) {
+    /**
+     * 사이트의 HTTP 인증(401). **지금 탭이 아니거나 묻는 호스트가 그 탭의 주 문서와 다른 사이트면 묻지 않고 취소한다**([PageDialogs.siteLoginAllowed]
+     * — 뒤의 탭이나 쪽 안의 남의 그림·틀이 지금 쪽 위에 로그인 창을 띄우지 못하게). 영역 이름은 줄여 따옴표로.
+     */
+    override fun askSiteLogin(tab: Tab, host: String, realm: String, handler: HttpAuthHandler) {
+        val mainDocuments = listOf(tab.committedUrl, tab.url, tab.mainUrl, tab.redirectUrl)
+        val sameSite = PageDialogs.siteLoginAllowed(host, mainDocuments)
+        if (tab != current || isFinishing || isDestroyed || !sameSite) {
+            trace("site login refused tab=${tab.id} current=${tab == current} $host")
+            handler.cancel()
+            // 뒤의 탭의 주 문서가 로그인을 청했으면 한 번 알린다(그 탭을 고를 때까지 다시 알리지 않는다) — 누르면 그 탭으로 가서 다시 불러 묻는다.
+            if (tab != current && sameSite && !tab.authNoticed && !isFinishing && !isDestroyed) {
+                tab.authNoticed = true
+                messages.show(getString(R.string.login_background, host), getString(R.string.login_go_tab)) {
+                    if (tab in tabs && !isDestroyed) {
+                        // 접혔거나 아직 열지 않은 탭이면 고르기가 이미 다시 연다 — 두 번 불러오지 않는다.
+                        val live = tab.webView != null && !tab.crashed
+                        select(tab)
+                        if (live) reloadTab(tab)
+                    }
+                }
+            }
+            return
+        }
         val user = EditText(this).apply {
             hint = getString(R.string.login_user)
             isSingleLine = true
@@ -3468,7 +3554,7 @@ class BrowserActivity : Activity(), PageHost {
         }
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.login_title, host))
-            .setMessage(realm)
+            .setMessage(PageDialogs.quotedRealm(realm).takeIf { it.isNotEmpty() }?.let { getString(R.string.login_realm, it) })
             .setView(form)
             .setPositiveButton(R.string.login) { _, _ -> handler.proceed(user.text.toString(), pass.text.toString()) }
             .setNegativeButton(R.string.cancel) { _, _ -> handler.cancel() }
@@ -3476,17 +3562,44 @@ class BrowserActivity : Activity(), PageHost {
             .show()
     }
 
-    override fun askExternal(url: String) {
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.external_title, ExternalLinks.label(url)))
+    /** 쪽이 다른 앱 고리로 갔다([PageClient]) — 지금 탭의 것만 묻는다(뒤의 탭이 지금 쪽 위에 창을 띄우지 못하게). */
+    override fun askExternal(tab: Tab, url: String) {
+        if (tab != current || isFinishing || isDestroyed) {
+            trace("external ignored tab=${tab.id}")
+            return
+        }
+        confirmExternal(tab, url)
+    }
+
+    /** '다른 앱으로 열까요?' — [tab] 이 청한 것이면 제목에 그 사슬을 시작한 호스트(누른 쪽·친 주소)를, 주소창의 마그넷이면 스킴만. */
+    private fun confirmExternal(tab: Tab?, url: String) {
+        // 창이 떠 있는 동안은 새로 묻지 않는다(창이 쌓이지 않게 — 쪽이 거듭 청해도 사용자가 답한 뒤에야).
+        if (externalDialog?.isShowing == true) {
+            trace("external ignored dialog showing")
+            return
+        }
+        val from = tab?.let { it.userNavHost.ifEmpty { PageDialogs.hostOf(it.committedUrl) } }.orEmpty()
+        // 사슬이 다른 호스트를 거쳐 왔으면(넘겨주기) 그 마지막 웹 홉도 — 누른 쪽과 실제로 다른 앱 고리를 낸 곳이 다를 수 있다.
+        val via = tab?.let { ExternalLinks.viaHost(from, it.userNavLastHost) }
+        val title = when {
+            from.isEmpty() -> getString(R.string.external_title, ExternalLinks.label(url))
+            via != null -> getString(R.string.external_title_via, from, via, ExternalLinks.label(url))
+            else -> getString(R.string.external_title_from, from, ExternalLinks.label(url))
+        }
+        externalDialog = AlertDialog.Builder(this)
+            .setTitle(title)
             .setMessage(R.string.external_warning)
-            .setPositiveButton(R.string.open) { _, _ -> openExternalApp(url) }
+            .setPositiveButton(R.string.open) { _, _ -> openExternalApp(tab, url) }
             .setNegativeButton(R.string.cancel, null)
+            .setOnDismissListener { externalDialog = null }
             .show()
     }
 
-    /** 다른 앱에 넘긴다(시스템이 받을 앱을 고른다). 받을 앱이 없으면 `intent:` 의 대신 열 주소, 그것도 없으면 알린다. */
-    private fun openExternalApp(url: String) {
+    /**
+     * 다른 앱에 넘긴다(시스템이 받을 앱을 고른다). 받을 앱이 없으면 `intent:` 의 대신 열 주소를 **청한 탭에**(그새 지금 탭이 바뀌었어도 — 닫혔으면
+     * 열지 않는다), 그것도 없으면 알린다.
+     */
+    private fun openExternalApp(tab: Tab?, url: String) {
         val intent = ExternalLinks.intentFor(url)
         val opened = intent != null && try {
             startActivity(intent)
@@ -3498,14 +3611,25 @@ class BrowserActivity : Activity(), PageHost {
         }
         if (!opened) {
             val fallback = ExternalLinks.fallbackUrl(url)
-            if (fallback != null) current?.let { load(it, fallback) } else Toast.makeText(this, R.string.no_app, Toast.LENGTH_SHORT).show()
+            val target = tab ?: current
+            if (fallback != null) {
+                if (target != null && target in tabs) load(target, fallback)
+            } else {
+                Toast.makeText(this, R.string.no_app, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
-    override fun openWindow(opener: Tab, resultMsg: Message): Boolean {
+    override fun openWindow(opener: Tab, resultMsg: Message, userGesture: Boolean): Boolean {
         // 새 탭을 고르며 살아 있는 탭을 줄여도 연 탭은 접히지 않는다([Tab.toFreeze]) — WebView 는 아래 메시지를 받을 때 연 탭에서 새 창의 내용을
         // 건네받는다. 그 전에 연 탭의 WebView 가 사라지면 새 창이 빈 탭이 된다(살아 있는 탭 수가 1 이거나 다른 탭이 모두 받는 중일 때 그랬다).
         val tab = newTab(select = true, opener = opener)
+        // 누른 팝업의 첫 이동은 사용자가 시작한 사슬이다(그 이동은 shouldOverrideUrlLoading 을 지나지 않을 수 있다) — 다른 앱 고리로 넘겨주면 묻는다.
+        if (userGesture) {
+            tab.userNavAt = SystemClock.elapsedRealtime()
+            tab.userNavHost = PageDialogs.hostOf(opener.committedUrl)
+            tab.userNavLastHost = ""
+        }
         val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
         transport.webView = tab.webView
         resultMsg.sendToTarget()
@@ -3661,7 +3785,7 @@ class BrowserActivity : Activity(), PageHost {
             if (resultCode == RESULT_OK && url != null) {
                 trace("library open $url")
                 val target = if (data.getBooleanExtra(LibraryActivity.RESULT_NEW_TAB, false)) newTab(select = true) else current ?: newTab(select = true)
-                load(target, url)
+                userLoad(target, url)
             }
             return
         }
@@ -3704,6 +3828,25 @@ class BrowserActivity : Activity(), PageHost {
         tab.progress = 100
         if (tab == current) showUrl()
         renderProgress(tab)
+        // 뒤의 탭이 받으려 하면 지금 쪽 위에 창을 띄우지 않는다 — 아래 알림 줄로 알리고, 누르면 그 탭으로 가서 묻는다.
+        // 알림 줄은 그 탭을 고를 때까지 한 번만 띄우고, 그 사이에 또 청하면 마지막 것만 둔다(쪽이 알림 줄을 거듭 덮어쓰지 못하게). 그 탭을
+        // 다른 길로 고르면 둔 것은 버린다([select] — 창이 저절로 뜨지 않게).
+        if (tab != current) {
+            if (isFinishing || isDestroyed) return
+            trace("download deferred tab=${tab.id}")
+            val first = tab.pendingDownload == null
+            tab.pendingDownload = { onDownload(tab, url, userAgent, contentDisposition, mimeType, contentLength) }
+            if (!first) return
+            messages.show(getString(R.string.download_background, downloadSource(tab, url)), getString(R.string.download_go_tab)) {
+                val ask = tab.pendingDownload
+                tab.pendingDownload = null
+                if (ask != null && tab in tabs && !isDestroyed) {
+                    select(tab)
+                    ask()
+                }
+            }
+            return
+        }
         if (url.startsWith("blob:", ignoreCase = true)) {
             onBlobDownload(tab, url, contentDisposition, mimeType)
             return
@@ -3721,7 +3864,7 @@ class BrowserActivity : Activity(), PageHost {
         }
         AlertDialog.Builder(this)
             .setTitle(R.string.download_question)
-            .setMessage(getString(R.string.download_detail, name, size))
+            .setMessage(getString(R.string.download_detail, name, size, downloadSource(tab, url)))
             .setPositiveButton(R.string.download) { _, _ -> saveFile() }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -3742,7 +3885,12 @@ class BrowserActivity : Activity(), PageHost {
             if (isDestroyed) return@findBlob
             if (offer == null) {
                 trace("blob none")
-                offerBlobHook(tab)
+                offerBlobHook(tab, url)
+                return@findBlob
+            }
+            // 묻는 사이 다른 탭으로 갔으면 묻지 않는다(넘겨받기를 거둔다).
+            if (tab != current) {
+                bridge.declineBlob(offer)
                 return@findBlob
             }
             val mime = offer.type.substringBefore(';').ifBlank { mimeType?.takeIf { it.isNotBlank() } ?: "" }.ifBlank { null }
@@ -3754,7 +3902,7 @@ class BrowserActivity : Activity(), PageHost {
             val size = if (offer.size >= 0) Formatter.formatShortFileSize(this, offer.size) else getString(R.string.size_unknown)
             AlertDialog.Builder(this)
                 .setTitle(R.string.download_question)
-                .setMessage(getString(R.string.download_detail, name, size))
+                .setMessage(getString(R.string.download_detail, name, size, downloadSource(tab, url)))
                 .setPositiveButton(R.string.download) { _, _ ->
                     askNotificationPermission()
                     bridge.acceptBlob(offer, downloads.startPushed(name, mime, offer.size))
@@ -3770,18 +3918,128 @@ class BrowserActivity : Activity(), PageHost {
      * 쪽이 blob 을 넘겨주지 못했다 — 쪽이 이미 주소를 거뒀거나 쪽의 CSP 가 읽기를 막았다. 사용자가 고르면 이 탭에 blob 갈고리를 걸고 쪽을 다시
      * 연다(그 사이트에 있는 동안만 — [PageBridge.armBlob]). 그 뒤 받기를 한 번 더 누르면 된다.
      */
-    private fun offerBlobHook(tab: Tab) {
+    private fun offerBlobHook(tab: Tab, url: String) {
         val view = tab.webView ?: return
         val bridge = tab.bridge ?: return
+        if (tab != current) return
+        // 출처를 읽을 수 없는 blob(`blob:null/…` — 샌드박스 틀·`data:` 문서가 만든 것)은 갈고리를 걸 틀을 고를 수 없다 — 묻지 않고 받지 못한다고.
+        if (PageBridge.blobOrigin(url) == null) {
+            trace("blob opaque origin")
+            Toast.makeText(this, R.string.download_blob_unsupported, Toast.LENGTH_LONG).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.download_blob_gone)
             .setMessage(R.string.download_blob_hook_question)
             .setPositiveButton(R.string.download_blob_hook) { _, _ ->
-                bridge.armBlob(view, Request.hostOf(tab.committedUrl))
-                reloadTab(tab)
+                // 갈고리는 그 blob 주소에 박힌 출처의 틀에만 건다(PageBridge.armBlob) — 걸지 못하면 다시 열지 않는다.
+                if (tab.webView !== view) return@setPositiveButton
+                if (bridge.armBlob(view, Request.hostOf(tab.committedUrl), url)) {
+                    reloadTab(tab)
+                } else {
+                    Toast.makeText(this, R.string.download_blob_unsupported, Toast.LENGTH_LONG).show()
+                }
             }
             .setNegativeButton(R.string.close, null)
             .show()
+    }
+
+    /** 내려받기 창에 적을 보내는 곳 — 그 주소의 호스트, `blob:` 이면 그 blob 을 만든 출처의 호스트, 없으면(`data:`) 그 쪽의 호스트. */
+    private fun downloadSource(tab: Tab, url: String): String {
+        val host = if (url.startsWith("blob:", ignoreCase = true)) {
+            PageBridge.blobOriginHost(url)
+        } else {
+            PageDialogs.hostOf(url)
+        }
+        return host.ifEmpty { PageDialogs.hostOf(tab.committedUrl) }.ifEmpty { getString(R.string.page_this) }
+    }
+
+    // ── 쪽의 JS 대화상자 ────────────────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * alert·confirm·prompt·떠나기 확인. **지금 탭의 것만** 띄우고(뒤의 탭은 취소), 같은 쪽(주 문서의 사이트)이 짧은 사이에 거듭 띄우면 저절로 닫고
+     * 한 번 알린다([PageDialogs.JsGate] — 대화상자를 띄우고 스스로 다시 부르는 쪽, 세션으로 되살아나 곧바로 띄우는 쪽에 갇히지 않게). 창에는
+     * '이 쪽의 창 막기' 가 있다. 막는 동안 떠나기 확인은 떠나게 둔다. [result] 는 꼭 한 번 끝낸다.
+     */
+    override fun jsDialog(tab: Tab, kind: PageDialogs.JsKind, url: String, message: String, defaultValue: String?, result: JsResult) {
+        val skip = { if (PageDialogs.skipConfirms(kind)) result.confirm() else result.cancel() }
+        if (tab != current || isFinishing || isDestroyed) {
+            trace("js dialog refused tab=${tab.id} $kind")
+            result.cancel()
+            return
+        }
+        // 셈은 주 문서의 사이트로(JsGate — 그 아래 이름들로 옮겨 다녀도 이어진다). 알림의 글에는 호스트.
+        val key = PageDialogs.hostOf(tab.committedUrl)
+        when (tab.jsDialogs.decide(key, SystemClock.elapsedRealtime())) {
+            PageDialogs.JsDecision.SHOW -> showJsDialog(tab, key, kind, url, message, defaultValue, result)
+            PageDialogs.JsDecision.BLOCKED_NOW -> {
+                trace("js dialogs blocked tab=${tab.id}")
+                skip()
+                noteJsBlocked(tab, key)
+            }
+            PageDialogs.JsDecision.BLOCKED -> skip()
+        }
+    }
+
+    private fun noteJsBlocked(tab: Tab, key: String) {
+        messages.show(getString(R.string.js_blocked, key.ifEmpty { getString(R.string.page_this) }), getString(R.string.js_allow_again)) {
+            tab.jsDialogs.unblock()
+        }
+    }
+
+    private fun showJsDialog(tab: Tab, key: String, kind: PageDialogs.JsKind, url: String, message: String, defaultValue: String?, result: JsResult) {
+        var done = false
+        fun settle(block: () -> Unit) {
+            if (done) return
+            done = true
+            block()
+        }
+        val skip = { if (PageDialogs.skipConfirms(kind)) result.confirm() else result.cancel() }
+        val from = PageDialogs.hostOf(url).ifEmpty { getString(R.string.page_this) }
+        val builder = AlertDialog.Builder(this)
+        val input = if (kind == PageDialogs.JsKind.PROMPT) {
+            EditText(this).apply {
+                isSingleLine = true
+                setText(PageDialogs.cleanMessage(defaultValue.orEmpty()))
+            }
+        } else {
+            null
+        }
+        if (kind == PageDialogs.JsKind.BEFORE_UNLOAD) {
+            // 쪽이 준 글은 보이지 않는다(크롬도 — 쪽이 사용자를 겁주는 글로 붙잡지 못하게).
+            builder.setTitle(R.string.js_leave_title)
+                .setMessage(getString(R.string.js_leave_message, from))
+                .setPositiveButton(R.string.js_leave) { _, _ -> settle { result.confirm() } }
+                .setNegativeButton(R.string.js_stay) { _, _ -> settle { result.cancel() } }
+        } else {
+            builder.setTitle(getString(R.string.js_title, from))
+                .setMessage(PageDialogs.cleanMessage(message))
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    settle {
+                        if (input != null) (result as? JsPromptResult)?.confirm(input.text.toString()) ?: result.confirm() else result.confirm()
+                    }
+                }
+            if (kind != PageDialogs.JsKind.ALERT) builder.setNegativeButton(R.string.cancel) { _, _ -> settle { result.cancel() } }
+            if (input != null) {
+                val box = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(Ui.dp(context, 20), Ui.dp(context, 8), Ui.dp(context, 20), 0)
+                    addView(input)
+                }
+                builder.setView(box)
+            }
+        }
+        builder.setNeutralButton(R.string.js_block) { _, _ ->
+            settle {
+                tab.jsDialogs.block()
+                trace("js dialogs blocked by user tab=${tab.id}")
+                skip()
+            }
+        }
+        builder.setOnCancelListener { settle { if (kind == PageDialogs.JsKind.ALERT) result.confirm() else result.cancel() } }
+        // 창이 어떤 길로든 닫히면(화면이 사라짐 포함) 결과를 끝낸다 — 끝내지 않으면 그 쪽의 스크립트가 멈춘 채 남는다.
+        builder.setOnDismissListener { settle { result.cancel() } }
+        builder.show()
     }
 
     private fun askNotificationPermission() {
@@ -3862,11 +4120,6 @@ class BrowserActivity : Activity(), PageHost {
 
         /** '찾은 미디어' 단추 — 지금 페이지에서 찾은 것이 없고 앞 페이지의 것만 있을 때. */
         const val MEDIA_DIM = 0.45f
-
-        /** 쪽이 가진 클래스·id 를 모은다(IIFE — 쪽에 이름을 남기지 않는다). 너무 큰 쪽은 앞의 것만. */
-        const val COLLECT_NAMES = "(function(){var c={},i={},e=document.querySelectorAll('[class],[id]');" +
-            "for(var k=0;k<e.length&&k<20000;k++){var x=e[k];if(typeof x.id==='string'&&x.id)i[x.id]=1;var l=x.classList;" +
-            "if(l)for(var j=0;j<l.length;j++)c[l[j]]=1}return{c:Object.keys(c).slice(0,8000),i:Object.keys(i).slice(0,4000)}})()"
 
         /** 투명한 1×1 GIF. */
         val TRANSPARENT_GIF: ByteArray = byteArrayOf(

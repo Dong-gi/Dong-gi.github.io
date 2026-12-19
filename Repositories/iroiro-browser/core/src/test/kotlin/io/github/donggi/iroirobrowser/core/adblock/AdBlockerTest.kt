@@ -345,6 +345,198 @@ class AdBlockerTest {
     }
 
     @Test
+    fun 목록_하나의_정규식_규칙은_수와_명령_합에_상한이_있다() {
+        // 짧은 정규식 규칙을 끝없이 넣은 목록 — 규칙마다의 명령 상한(ListRegex.MAX_PROGRAM)으로는 묶이지 않아 엔진을 지을 때 메모리가 바닥났다.
+        val many = (0 until FilterParser.MAX_REGEX_RULES + 500).map { "/ad${it}x/" } + "||ads.test^"
+        val parsed = FilterParser.parse(many.joinToString("\n"))
+        assertEquals(FilterParser.MAX_REGEX_RULES, parsed.network.count { it.regex != null })
+        assertEquals(500, parsed.skipped, "넘은 것은 건너뛴다")
+        assertTrue(parsed.network.any { it.host == "ads.test" }, "정규식이 아닌 규칙은 그대로")
+        assertEquals("/ad0x/", parsed.network.first().text, "앞에서부터 받는다")
+        // 명령 합 — 규칙 하나가 4천 명령 남짓이면 상한에서 멈춘다. 그 뒤에도 남은 자리에 드는 작은 규칙은 받는다.
+        val big = (0 until 200).map { i -> "/$i" + "a{999}b{999}c{999}d{999}" + "/" }
+        val heavy = FilterParser.parse((big + "/tiny/").joinToString("\n"))
+        val sizes = heavy.network.mapNotNull { it.regex?.size }
+        assertTrue(sizes.sum() <= FilterParser.MAX_REGEX_PROGRAM)
+        assertTrue(sizes.size in 2 until 200, "${sizes.size}")
+        assertEquals("/tiny/", heavy.network.last().text)
+        assertEquals(200 + 1 - sizes.size, heavy.skipped)
+        // 판단.
+        assertTrue(FilterParser.regexFits(0, 0, ListRegex.MAX_PROGRAM))
+        assertTrue(FilterParser.regexFits(FilterParser.MAX_REGEX_RULES - 1, FilterParser.MAX_REGEX_PROGRAM - 10L, 10))
+        assertFalse(FilterParser.regexFits(FilterParser.MAX_REGEX_RULES - 1, FilterParser.MAX_REGEX_PROGRAM - 10L, 11))
+        assertFalse(FilterParser.regexFits(FilterParser.MAX_REGEX_RULES, 0, 1))
+    }
+
+    @Test
+    fun 요청_하나가_정규식들에_쓰는_걸음은_합에_상한이_있고_규칙을_끄지_않는다() {
+        val url = "https://x.test/" + "a".repeat(2_000) + "matchme"
+        val lower = url.lowercase()
+        val own = ListRegex.budgetFor(url.length)
+        fun steps(rule: String) = ListRegex.compile(rule.trim('/'), ignoreCase = true)!!.stepsFor(lower)
+        val site = "https://site.test/"
+
+        // 가벼운 정규식 수백 개 — 상한이 목록의 정규식 규칙 수에 비례하므로 뒤의 규칙까지 본다(못 박은 상한이면 요청마다 늘 밀렸다).
+        val light = (0 until 150).map { "/a+q$it/" }
+        val lightTotal = light.sumOf { steps(it) }
+        assertTrue(lightTotal > ListRegex.requestBudgetFor(url.length), "전제 — 규칙 수를 보지 않는 바탕 상한은 넘는다($lightTotal)")
+        val off = CopyOnWriteArrayList<NetworkRule>()
+        val hits = CopyOnWriteArrayList<Long>()
+        val many = AdBlocker(listOf(FilterParser.parse((light + "/matchme/").joinToString("\n"))), { off += it }, { hits += it })
+        assertEquals(151, many.regexRuleCount)
+        assertTrue(lightTotal + steps("/matchme/") <= ListRegex.requestBudgetFor(url.length, 151), "전제 — 목록의 몫 안($lightTotal)")
+        assertNotNull(many.shouldBlock(url, many.page(site), RequestType.SCRIPT), "수백 개 뒤의 규칙도 본다")
+        assertTrue(off.isEmpty() && hits.isEmpty())
+
+        // 무거운 규칙 — 하나하나는 제 예산 안이지만 반 넘게 쓴다. 합이 상한에 닿으면 그 요청에서 남은 정규식 규칙을 보지 않고, 끄지는 않는다.
+        val count = 24
+        val cap = ListRegex.requestBudgetFor(url.length, count + 1)
+        val matchme = steps("/matchme/")
+        val heavyCore = (1..200).map { "a?".repeat(it) + "q" }.first { p ->
+            val s = steps("/$p/")
+            s in own / 2..own * 9 / 10 && cap % s > 2 * matchme
+        }
+        val heavy = (0 until count).map { "/$heavyCore$it/" }
+        val each = steps(heavy[0])
+        assertTrue(heavy.all { steps(it) == each } && each <= own, "전제 — 하나하나는 예산 안($each / $own)")
+        assertTrue(each * count > cap, "전제 — 합은 상한을 넘는다")
+        val capped = AdBlocker(listOf(FilterParser.parse((heavy + "/matchme/").joinToString("\n"))), { off += it }, { hits += it })
+        val page = capped.page(site)
+        assertNull(capped.shouldBlock(url, page, RequestType.SCRIPT), "상한에 닿은 뒤의 정규식 규칙은 이 요청에서 보지 않는다")
+        assertTrue(off.isEmpty(), "끄지 않는다")
+        assertEquals(listOf(1L), hits, "닿은 것을 알린다(1·2·4… 번째)")
+        // 남은 걸음이 모자라 멈춘 규칙은, 다음부터 남은 걸음이 제 예산보다 적으면 돌리지 않고 건너뛴다 — 요청마다 남은 합을 다 먹지 않으므로
+        // 몇 요청 안에 뒤의 가벼운 규칙이 돈다.
+        val reached = (1..count).firstOrNull { capped.shouldBlock(url, page, RequestType.SCRIPT) != null }
+        assertNotNull(reached, "뒤의 가벼운 규칙이 끝내 돈다")
+        assertTrue(off.isEmpty(), "그래도 끄지 않는다")
+        assertTrue(hits.size >= 2 && hits.zipWithNext().all { (a, b) -> b == 2 * a })
+        // 다음 요청은 다시 제 상한을 받는다 — 짧은 주소면 모두 돈다.
+        assertNotNull(capped.shouldBlock("https://x.test/matchme", page, RequestType.SCRIPT))
+        // 그 규칙 하나뿐이면 긴 주소에도 맞는다.
+        assertTrue(blocker("/matchme/").blocks(url))
+
+        // 예외는 따로 된 합을 받는다 — 막는 정규식들($important — 먼저 본다)이 합을 다 써도 예외의 정규식은 본다(못 보면 풀어 줄 요청을 막는다).
+        // 막는 쪽이 요청마다 규칙을 건너뛰게 된 뒤에도 그렇다.
+        val important = heavy.map { "$it\$important" }
+        val withException = AdBlocker(listOf(FilterParser.parse((important + "||x.test^" + "@@/matchme/").joinToString("\n"))))
+        repeat(count + 2) { assertNull(withException.shouldBlock(url, withException.page(site), RequestType.SCRIPT), "$it 번째") }
+        assertNotNull(withException.shouldBlock("https://x.test/a.js", withException.page(site), RequestType.SCRIPT))
+        // 무거운 목록 뒤의 다른 목록에 든 예외도.
+        val split = AdBlocker(listOf(FilterParser.parse(important.joinToString("\n")), FilterParser.parse("||x.test^\n@@/matchme/")))
+        repeat(count + 2) { assertNull(split.shouldBlock(url, split.page(site), RequestType.SCRIPT), "$it 번째") }
+
+        // 목록마다 제 몫 — 무거운 목록이 제 몫을 다 써도 다른 목록의 정규식은 첫 요청부터 본다(한 목록이 다른 목록을 굶기지 못한다).
+        val hits2 = CopyOnWriteArrayList<Long>()
+        val own2 = AdBlocker(listOf(FilterParser.parse(heavy.joinToString("\n")), FilterParser.parse("/matchme/")), { off += it }, { hits2 += it })
+        assertNotNull(own2.shouldBlock(url, own2.page(site), RequestType.SCRIPT), "다른 목록의 몫으로 본다")
+        assertEquals(listOf(1L), hits2, "무거운 목록은 제 몫에 닿았다")
+        assertTrue(off.isEmpty())
+        // 목록 하나의 몫은 규칙 하나 예산의 MAX_REQUEST_FACTOR 배까지 — 규칙 1,000개의 목록이어도.
+        assertEquals(16L, ListRegex.MAX_REQUEST_FACTOR)
+        assertEquals(ListRegex.MAX_REQUEST_FACTOR, ListRegex.requestFactor(FilterParser.MAX_REGEX_RULES))
+        assertEquals(ListRegex.REQUEST_BUDGET_FACTOR, ListRegex.requestFactor(0))
+        assertEquals(ListRegex.REQUEST_BUDGET_FACTOR + 1, ListRegex.requestFactor(ListRegex.RULES_PER_EXTRA_BUDGET))
+
+        // 예외는 건너뛰지 않는다 — 막는 쪽처럼 '멈춘 적 있는 규칙' 을 건너뛰면 풀어 줄 예외가 빠질 수 있다. 무거운 예외들이 몫을 다 쓰면 그 뒤의
+        // 예외는 요청마다 같은 자리에서 몫에 닿는다(막는 쪽과 달리 차례가 바뀌지 않는다).
+        val heavyAllow = heavy.map { "@@$it" }
+        val allowCapped = AdBlocker(listOf(FilterParser.parse((heavyAllow + "@@/matchme/" + "||x.test^").joinToString("\n"))))
+        repeat(count + 2) { assertNotNull(allowCapped.shouldBlock(url, allowCapped.page(site), RequestType.SCRIPT), "$it 번째") }
+        assertNull(allowCapped.shouldBlock("https://x.test/matchme", allowCapped.page(site), RequestType.SCRIPT), "짧은 주소면 닿지 않는다")
+    }
+
+    @Test
+    fun 모든_목록을_합한_정규식_몫에도_상한이_있고_고르게_깎는다() {
+        val total = ListRegex.MAX_TOTAL_FACTOR.toDouble()
+        // 들어 있는 넷 꼴(EasyList·EasyPrivacy·uBO·YousList 의 정규식 18·7·28·0개) — 합 상한 안이라 제 몫을 다 받는다. 정규식이 없는 목록은 0.
+        val builtin = intArrayOf(18, 7, 28, 0)
+        assertEquals(listOf(5.0, 4.0, 5.0, 0.0), ListRegex.shares(builtin).toList())
+        // 무거운 목록(정규식 1,000개 — 몫 16)을 여럿 더해도 합은 상한을 넘지 않고, 작은 몫(들어 있는 넷)은 그대로, 큰 것들은 남은 것을 똑같이 나눈다.
+        for (heavy in 1..40) {
+            val rules = builtin + IntArray(heavy) { FilterParser.MAX_REGEX_RULES }
+            val shares = ListRegex.shares(rules)
+            assertTrue(shares.sum() <= total + 1e-9, "$heavy: ${shares.sum()}")
+            val big = shares.drop(builtin.size)
+            assertTrue(big.all { kotlin.math.abs(it - big[0]) < 1e-9 }, "$heavy — 큰 것끼리 같은 몫")
+            assertTrue(big[0] <= ListRegex.MAX_REQUEST_FACTOR)
+            if (heavy <= 3) {
+                assertEquals(listOf(5.0, 4.0, 5.0, 0.0), shares.take(4).toList(), "$heavy — 들어 있는 넷은 깎이지 않는다")
+                assertEquals(minOf(16.0, (total - 14) / heavy), big[0], 1e-9)
+            } else {
+                assertTrue(shares.take(4).sum() < 14.0, "$heavy — 넷부터는 함께 깎인다")
+            }
+            if (heavy == 1) assertEquals(16.0, big[0])
+        }
+        // 목록이 아주 많으면 작은 몫도 함께 깎인다 — 그래도 모두 같은 몫이고 합은 상한이다.
+        val crowd = ListRegex.shares(IntArray(64) { 5 })
+        assertEquals(total, crowd.sum(), 1e-9)
+        assertTrue(crowd.all { kotlin.math.abs(it - total / 64) < 1e-9 })
+        // 엔진도 그 몫으로 — 무거운 목록 다섯이어도 요청 하나가 쓰는 걸음의 합이 상한 안이다.
+        val engine = AdBlocker(List(5) { k -> FilterParser.parse((0 until 200).joinToString("\n") { "/a?a?a?q$k-$it/" }) } + FilterParser.parse("/ok/"))
+        assertTrue(engine.regexShares.sum() <= total + 1e-9)
+        assertEquals(4.0, engine.regexShares.last(), "규칙 하나의 목록은 제 몫을 다")
+    }
+
+    @Test
+    fun 목록의_숨김_규칙은_제_규칙_밖으로_넘치지_않는다() {
+        // 숨김 규칙은 한 <style> 에 이어 붙는다(CosmeticEngine.css) — 한 줄이 뒤 규칙(사용자가 숨긴 요소 포함)을 삼키거나 규칙을 들여오면 안 된다.
+        val backslash = 92.toChar()
+        val bad = listOf(
+            "@import url(https://evil.test/x.css);a",
+            "@media print",
+            // 맨 윗자리의 <!-- · --> 는 버려진다 — 그 뒤의 @ 가 맨 앞이 된다.
+            "<!--@media print",
+            "--> @media print",
+            " <!-- --> @import \"https://evil.test/x.css\"",
+            "a /" + "* x",
+            "a *" + "/ b",
+            "a;b",
+            "a[href=\"x",
+            "a[title='x",
+            "div:not(.a",
+            "a[x",
+            "a[x]]",
+            "a)",
+            ":is(a]",
+            "a[x=\"y" + backslash + "\"]",
+            "a$backslash",
+            "a" + 1.toChar() + "b",
+            "a" + 0x7f.toChar(),
+            "a[x=\"" + 12.toChar() + "\"]",
+            // 따옴표 없는 url( 은 따옴표·괄호를 다르게 읽는다 — 짝이 맞아 보여도 뒤를 삼킨다. 이스케이프로 쓴 이름도 같다.
+            "x url(a\")(\")",
+            "x URL(a)",
+            "x u" + backslash + "72l(a)",
+            "x " + backslash + "75 rl(a)",
+            "x u" + backslash + "52 L(a)",
+        )
+        for (sel in bad) {
+            assertFalse(FilterParser.closedSelector(sel) && FilterParser.isPlainSelector(sel), sel)
+            assertTrue(FilterParser.parse("##$sel").cosmetic.isEmpty(), sel)
+        }
+        // 따옴표 안의 `;`·주석 꼴·괄호는 글자일 뿐이다 — 목록의 속성 선택자가 그대로 산다.
+        val good = listOf(
+            "a[href^=\"http://x/" + "*;(\"]",
+            "[style*=\"a;b\"]",
+            "div:not([class*=\"ad\"])",
+            "a[title='it" + backslash + "'s']",
+            ".a$backslash:b",
+            "a[href*=\"/" + "*\"]",
+            "#ad > div:nth-child(2n+1)",
+            "a[href^=\"https://ad.\"]",
+            "div[style=\"a: b;\tc: d\"]",
+            "a:not(.curl)",
+            "x-url-box:has(> .a)",
+            "[data-u=\"url(x)\"]",
+        )
+        for (sel in good) {
+            assertTrue(FilterParser.isPlainSelector(sel), sel)
+            assertEquals(listOf(sel), FilterParser.parse("example.test##$sel").cosmetic.map { it.selector }, sel)
+        }
+    }
+
+    @Test
     fun 첫_조각을_되풀이한_긴_주소도_곧바로_끝난다() {
         // 첫 조각이 맞는 자리마다 뒤의 조각을 주소 끝까지 찾으면 길이의 제곱이다(UrlPattern.matches). 뒤 조각의 머리 글자가 자주 나오게
         // 했다 — 드물면 JVM 의 indexOf(벡터 명령)가 워낙 빨라 이 PC 에서는 제곱이 3초 안에 숨는다(폰은 훨씬 느리다).

@@ -1,6 +1,7 @@
 package io.github.donggi.iroirobrowser.net
 
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.net.Authenticator
 import java.net.InetAddress
@@ -8,12 +9,19 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.file.Files
+import java.security.KeyStore
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -25,9 +33,12 @@ class HttpFetcherTest {
 
     private val closeables = ArrayList<Closeable>()
 
+    private val defaultTls = HttpsURLConnection.getDefaultSSLSocketFactory()
+
     @AfterTest
     fun cleanUp() {
         Authenticator.setDefault(null)
+        HttpsURLConnection.setDefaultSSLSocketFactory(defaultTls)
         closeables.forEach { runCatching { it.close() } }
     }
 
@@ -102,7 +113,7 @@ class HttpFetcherTest {
         places += keep(Scripted(reply = challenge(relay.realm)))
         // 127.0.0.2 는 이 PC(윈도)에서 따로 설정 없이 선다. 이 자리가 시험의 이빨이다 — 인증기가 사이트의 401 에도 답하게
         // 되돌려 보면 여기서만 계정이 실린다(되돌려 확인했다). 그래서 건너뛰지 않는다.
-        places += keep(Scripted("127.0.0.2", relay.port, challenge(relay.realm)))
+        places += keep(Scripted("127.0.0.2", relay.port, reply = challenge(relay.realm)))
         for (place in places) {
             for (path in listOf("/407", "/401")) {
                 val code = try {
@@ -217,6 +228,63 @@ class HttpFetcherTest {
     }
 
     @Test
+    fun https_만_받으면_https_가_아닌_홉에는_붙지_않는다() {
+        // 광고 목록 — 처음 주소가 http 면 연결을 열지 않는다.
+        val plain = keep(Scripted { ok("plain") })
+        assertFailsWith<HttpFetcher.InsecureHop> { HttpFetcher(DIRECT, httpsOnly = true).get("http://127.0.0.1:${plain.port}/list.txt") }
+        assertEquals(emptyList(), plain.startLines.toList())
+        assertTrue(HttpFetcher.hopAllowed("https", httpsOnly = true))
+        assertFalse(HttpFetcher.hopAllowed("http", httpsOnly = true))
+        assertTrue(HttpFetcher.hopAllowed("http", httpsOnly = false))
+        // https 목록이 http 로 넘겨준다 — 그 홉에 붙지 않는다. https 끼리의 넘겨주기는 따른다. 시험만의 인증서(이 시험이 keytool 로 짓는다)를 믿게 한다.
+        val context = testTls()
+        HttpsURLConnection.setDefaultSSLSocketFactory(context.socketFactory)
+        lateinit var tls: Scripted
+        tls = keep(
+            Scripted(server = context.serverSocketFactory.createServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) { head ->
+                when (head.startLine.split(' ')[1]) {
+                    "/down" -> redirectTo("http://127.0.0.1:${plain.port}/list.txt")
+                    "/hop" -> redirectTo("https://127.0.0.1:${tls.port}/final")
+                    else -> ok("tls")
+                }
+            },
+        )
+        assertFailsWith<HttpFetcher.InsecureHop> { HttpFetcher(DIRECT, httpsOnly = true).get("https://127.0.0.1:${tls.port}/down").close() }
+        assertEquals(emptyList(), plain.startLines.toList(), "http 홉에는 붙지 않았다")
+        HttpFetcher(DIRECT, httpsOnly = true).get("https://127.0.0.1:${tls.port}/hop").use { r ->
+            assertEquals(200, r.code)
+            assertEquals(1, r.redirects)
+            assertEquals("tls", r.body.readBytes().decodeToString())
+        }
+        // 고르지 않으면 예전처럼 https 에서 http 로도 따른다(내려받기 — 사이트가 그렇게 넘겨준다).
+        HttpFetcher(DIRECT).get("https://127.0.0.1:${tls.port}/down").use { r ->
+            assertEquals("plain", r.body.readBytes().decodeToString())
+        }
+    }
+
+    /** 시험만의 TLS — 127.0.0.1 의 자체 서명 인증서를 JDK 의 keytool 로 지어 서버의 열쇠와 손님의 믿음에 함께 쓴다(시험의 임시 폴더에만). */
+    private fun testTls(): SSLContext {
+        val dir = Files.createTempDirectory("fetcher-tls").toFile()
+        try {
+            val store = File(dir, "test.p12")
+            val secret = "test-only-store"
+            val tool = File(System.getProperty("java.home"), "bin").listFiles()!!.first { it.name == "keytool" || it.name == "keytool.exe" }
+            val p = ProcessBuilder(
+                tool.path, "-genkeypair", "-alias", "t", "-keyalg", "RSA", "-keysize", "2048", "-validity", "2", "-dname", "CN=127.0.0.1",
+                "-ext", "SAN=ip:127.0.0.1", "-keystore", store.path, "-storetype", "PKCS12", "-storepass", secret, "-keypass", secret,
+            ).redirectErrorStream(true).start()
+            p.inputStream.readBytes()
+            assertEquals(0, p.waitFor(), "keytool")
+            val keys = KeyStore.getInstance("PKCS12").apply { store.inputStream().use { load(it, secret.toCharArray()) } }
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(keys, secret.toCharArray()) }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(keys) }
+            return SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, tmf.trustManagers, null) }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun 오류_응답의_몸도_읽는다() {
         val origin = keep(FakeOrigin())
         HttpFetcher(DIRECT).get("http://127.0.0.1:${origin.port}/missing").use { r ->
@@ -261,8 +329,12 @@ class HttpFetcherTest {
     }
 
     /** 받은 머리를 적고 [reply] 가 돌려준 답(머리와 몸 — 닫는 답)을 쓴 뒤 닫는 서버. 계정 머리(`Authorization`·`Proxy-Authorization`)도 적는다. */
-    private class Scripted(val host: String = "127.0.0.1", port: Int = 0, private val reply: (HttpHead) -> String) : Closeable {
-        private val server = ServerSocket(port, 50, InetAddress.getByName(host))
+    private class Scripted(
+        val host: String = "127.0.0.1",
+        port: Int = 0,
+        private val server: ServerSocket = ServerSocket(port, 50, InetAddress.getByName(host)),
+        private val reply: (HttpHead) -> String,
+    ) : Closeable {
         private val pool = Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } }
         val port: Int = server.localPort
         val startLines = CopyOnWriteArrayList<String>()

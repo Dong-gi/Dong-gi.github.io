@@ -141,7 +141,10 @@ class Socks5Server internal constructor(
      *
      *  - `clientFacing`: `client.localAddress`(192.168.49.1)에만 묶는다 — 다른 인터페이스에서는 닿지도 않는다. 출발 주소가 `client.inetAddress`
      *    가 아니면 버린다(출발지 **고정**). 포트만 첫 패킷에서 배운다.
-     *  - `remoteFacing`: 원격으로 보내고 답을 받는 전용 소켓. 여기로 온 것은 뜻으로 '답' 이라 어림할 것이 없다.
+     *  - `remoteFacing`: 원격으로 보내고 답을 받는 전용 소켓(와일드카드에 묶인다 — [Outbound.openUdp]). 손님 쪽과 갈라 두어 손님 자리를
+     *    빼앗기는 일은 없지만, 그 포트에 닿는 것은 누구든 보낼 수 있다. 그래서 **출발지가 [DestinationPolicy.isBlocked] 에 걸리는 것은 버린다**
+     *    — 폰의 다른 앱(루프백·폰 자신의 주소), 폰이 붙은 LAN 의 기기, 같은 그룹의 다른 손님. 보낼 때 같은 판정으로 그쪽에는 보내지 않으므로
+     *    정상 답을 잃지 않는다.
      *
      * BND.ADDR/PORT 로는 `clientFacing` 의 주소·포트를 답한다. 묶음 하나가 스레드 셋(이 일꾼 + 두 방향)과 64 KiB 버퍼 둘을 쓴다 — 동시 묶음은
      * [MAX_UDP_ASSOCIATIONS] 까지, 셋째 스레드는 [ThreadBudget] 에서 하나 더 쥔다(못 쥐면 일반 실패로 답한다).
@@ -153,8 +156,8 @@ class Socks5Server internal constructor(
      *
      * ## 남는 한계
      *
-     *  - `remoteFacing` 에 온 답이 우리가 보낸 요청의 답인지 견주지 않는다(NAT 표 없음). 보통의 SOCKS5 중계와 같은 수준이고, 길 밖의 공격자는
-     *    임의 포트를 맞혀야 한다.
+     *  - `remoteFacing` 에 온 답이 우리가 보낸 요청의 답인지 견주지 않는다(NAT 표 없음) — 막히지 않는 출발지(인터넷의 아무 호스트)가 포트를
+     *    맞히면 손님에게 꽂힌다. 보통의 SOCKS5 중계와 같은 수준이고, 길 밖의 공격자는 임의 포트를 맞혀야 한다.
      *  - 요청의 DST.ADDR/DST.PORT 를 쓰지 않는다. 출발 **주소**는 `client.inetAddress` 로 고정되어 탈취는 막힌다. 포트까지 고정하려면 0 이 아닐
      *    때만 써야 한다(RFC 1928 7절은 모를 때 0 을 넣게 한다).
      */
@@ -311,7 +314,8 @@ class Socks5Server internal constructor(
     }
 
     /**
-     * 원격 → 손님. [remoteFacing] 에 온 것은 뜻으로 답이다. 손님의 포트를 아직 모르면 보낼 곳이 없어 버린다. 여기를 지나간 것은 묶음의
+     * 원격 → 손님. [remoteFacing] 에 온 것 가운데 출발지가 막힌 곳이 아닌 것을 답으로 넘긴다([handleUdpAssociate] 의 머리말 — 견줌 표는
+     * 없다). 손님의 포트를 아직 모르면 보낼 곳이 없어 버린다. 여기를 지나간 것은 묶음의
      * '살아 있음' 으로 치지 않는다(원격이 죽은 묶음을 붙들지 못하게 — [handleUdpAssociate] 의 머리말).
      */
     private fun relayRemoteToClient(
@@ -335,6 +339,9 @@ class Socks5Server internal constructor(
 
             val target = clientPort.get()
             if (target < 0) continue
+            // 막힌 출발지(폰의 다른 앱·LAN·같은 그룹의 다른 손님)는 답일 수 없다 — 그쪽으로는 보내지 않는다([relayClientToRemote]).
+            // 기록하지 않는다(출발지를 남기지 않고, 쏟아지면 기록이 넘친다).
+            if (env.destinations.isBlocked(pkt.address)) continue
 
             val wrapped = buildUdpHeader(pkt.address, pkt.port, pkt.data, pkt.offset, pkt.length)
             env.onBytesOut(pkt.length.toLong())

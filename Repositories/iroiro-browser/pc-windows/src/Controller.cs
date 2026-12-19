@@ -716,7 +716,9 @@ namespace WebTether
                 int loopSeen = 0;
                 Action<string, string> onOutput = (src, line) =>
                 {
-                    log.Write(src, line);
+                    // 목적지가 든 세션 줄은 파일·메모리에 쓰지 않는다(SessionLines) — 고리 감지는 원래 줄을 본다.
+                    var kept = SessionLines.ForLog(line);
+                    if (kept != null) log.Write(src, kept);
                     var dst = LoopGuard.Match(line, proxyHost);
                     if (dst == null || Volatile.Read(ref loopSeen) != 0) return;
                     // 줄만으로는 고리라고 하지 않는다 — 폰으로 가는 길이 실제로 Wi-Fi 를 떠났을 때만(확인하지 못하면 고리로 본다).

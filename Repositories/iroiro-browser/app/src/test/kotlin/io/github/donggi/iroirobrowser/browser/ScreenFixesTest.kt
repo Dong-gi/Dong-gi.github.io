@@ -166,7 +166,7 @@ class ScreenFixesTest {
         assertTrue(CaptureSession.admits(CaptureSession.MAX_BUFFERS, known = true))
         val sessions = source("browser/CaptureSessions.kt")
         val append = body(sessions, "fun append(sb: Int")
-        assertTrue(append.contains("if (!accepts(waiting, length, init)) {"))
+        assertTrue(append.contains("if (!accepts(waiting, cost, init)) {"))
         assertFalse(append.contains("if (!init) {"), "초기 조각이면 무조건 받던 길")
         val add = body(sessions, "fun addBuffer(")
         assertTrue(add.indexOf("if (!admits(buffers.size, buffers.containsKey(sb))) return") in 0 until add.indexOf("clips.putIfAbsent("))
