@@ -84,7 +84,7 @@ object WatchRules {
         // 놓이는 순간(`rename`)의 `MOVED_TO` 는 진짜 이름으로 오므로 그것 하나로 충분하다.
         if (name.startsWith(AtomicFileWriter.PART_PREFIX) && name.endsWith(AtomicFileWriter.PART_SUFFIX)) return false
         // 휴지통 폴더는 목록에 나오지 않는다(`DirectoryLister`). 그 폴더가 생긴 것으로 다시 읽을 까닭이 없다.
-        if (name == TrashStore.DIR_NAME) return false
+        if (name.equals(TrashStore.DIR_NAME, ignoreCase = true)) return false
         return true
     }
 }

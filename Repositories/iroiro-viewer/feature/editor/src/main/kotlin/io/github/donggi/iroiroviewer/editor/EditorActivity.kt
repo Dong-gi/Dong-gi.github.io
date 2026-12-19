@@ -18,6 +18,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
 import android.util.TypedValue
@@ -29,6 +30,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
@@ -38,6 +40,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -213,7 +216,78 @@ class EditorActivity : Activity() {
         if (!HostBridge.isSupported()) return showError(EditorRules.Error.WEBVIEW)
 
         showStatus(getString(R.string.editor_opening))
-        recopy(null) { copied, _ -> openCopied(copied, null) }
+        // 문서를 여는 편집기로 센다 — 위에서 오류로 끝난 화면은 쪽을 띄우지 않으므로 세지 않는다(다음 문서의 비우기를 막지 않게).
+        liveEditors += this
+        // 새 문서다 — 앞 문서가 엔진의 저장소에 남긴 것을 비운 **뒤에** 떠 오고 연다(사용자 결정, [clearStorageThen]).
+        clearStorageThen { recopy(null) { copied, _ -> openCopied(copied, null) } }
+    }
+
+    /**
+     * 엔진의 웹 저장소를 비우고 [next] 를 부른다 — **새 문서를 열 때마다**(사용자 결정: 문서 사이에 남는 것을 없애고, 엔진이 그곳에 두던 화면
+     * 설정 — rhwp 의 `rhwp-settings` 따위 — 을 매번 잃는 대가를 받아들였다). 편집기의 쪽은 모두 같은 가짜 출처라 앞 문서가 localStorage·
+     * IndexedDB 에 남긴 것을 다음 문서가 읽을 수 있었다. 같은 문서를 다시 여는 길(보기 → 편집·'다시 열기')은 비우지 않는다.
+     *
+     * 지우는 범위 — 이 프로세스(:editor)의 WebView 자료 폴더(`app_webview_editor`, `IroiroApp` 이 접미어를 건다)뿐이다. 문서 뷰어·텍스트 뷰어의
+     * WebView 는 주 프로세스의 다른 폴더라 닿지 않는다. 비우는 것은 쿠키(`removeAllCookies`)와 `WebStorage.deleteAllData` — 문서가 말하는
+     * 범위는 Web SQL·HTML5 Web Storage(localStorage)이고, IndexedDB 까지 지운다는 것은 Chromium 의 구현으로 짐작한 것이다(기기에서 확인하지
+     * 않았다 — Cache Storage 도). HTTP 캐시는 비우지 않는다 — 쪽의 요청은 모두 가로채어 답하므로(`AssetServer`) 담길 것이 없다고 보았다(확인하지 않았다).
+     *
+     * 차례 — 두 저장소를 얻고(이 프로세스에서 처음이면 `CookieManager.getInstance` 가 WebView 를 세우느라 주 스레드를 한동안 막는다),
+     * `deleteAllData` 를 **곧바로** 부른다. 그다음 쿠키를 지우고, 그 콜백에서 `getOrigins` 가 빈 답을 줄 때까지(또는 [STORAGE_CLEAR_WAIT_MS])
+     * 기다렸다가 [next] 를 부른다. 안전판(그보다 조금 긴 시간 — 콜백이 오지 않아도 '여는 중' 에 멎지 않게)은 저장소를 얻은 **뒤에** 건다 —
+     * 앞에 걸면 WebView 를 세우는 동안 시간이 지나 비우기도 부르기 전에 열 수 있었다. 안전판이 먼저 돌면 `deleteAllData` 는 이미 불렸고
+     * 끝 신호(빈 답)와 쿠키 지우기의 끝을 받지 못했을 뿐이다 — 그 상태로 연다. 늦게 온 콜백은 이미 열었으면 아무것도 하지 않는다(열린 문서 밑에서
+     * 다시 비우지 않는다). 그사이 화면이 끝나면 부르지 않는다.
+     *
+     * 같은 프로세스에 **살아 있는 다른 편집기**가 있으면 비우지 않는다 — 그 문서의 쪽이 쓰고 있는 저장소를 밑에서 지우면 그 편집기가 망가진다
+     * ([EditorRules.clearsStorageOnOpen]).
+     */
+    private fun clearStorageThen(next: () -> Unit) {
+        val others = liveEditors.count { it !== this && !it.isFinishing && !it.isDestroyed }
+        if (!EditorRules.clearsStorageOnOpen(others)) {
+            if (BuildConfig.DEBUG) Log.i(TAG, "storage kept — $others other editor(s) open")
+            next()
+            return
+        }
+        // 처음이면 여기서 WebView 가 선다(주 스레드를 막는다) — 시간을 재고 안전판을 거는 것은 그 뒤다.
+        val cookies = CookieManager.getInstance()
+        val storage = WebStorage.getInstance()
+        storage.deleteAllData()
+        var proceeded = false
+        val proceed = {
+            if (!proceeded && !isFinishing && !isDestroyed) {
+                proceeded = true
+                next()
+            }
+        }
+        val since = SystemClock.uptimeMillis()
+        // 마지막 안전판 — 콜백이 오지 않아도 화면이 '여는 중' 에 멎지 않게.
+        main.postDelayed({
+            if (BuildConfig.DEBUG && !proceeded) Log.i(TAG, "storage clear unconfirmed — opening")
+            proceed()
+        }, STORAGE_CLEAR_WAIT_MS + STORAGE_POLL_MS * 5)
+        cookies.removeAllCookies {
+            if (proceeded) return@removeAllCookies
+            awaitStorageEmpty(storage, since, { proceeded }) { proceed() }
+        }
+    }
+
+    /**
+     * `getOrigins` 가 빈 답을 줄 때까지 묻는다 — `deleteAllData` 가 끝났다는 신호로 쓴다. [STORAGE_CLEAR_WAIT_MS] 가 지나면 그대로 간다.
+     * 이미 열었으면([done]) 더 묻지 않는다.
+     */
+    private fun awaitStorageEmpty(storage: WebStorage, since: Long, done: () -> Boolean, then: () -> Unit) {
+        if (done()) return
+        storage.getOrigins { origins ->
+            if (done()) return@getOrigins
+            val empty = (origins as Map<*, *>?).isNullOrEmpty()
+            if (empty || SystemClock.uptimeMillis() - since >= STORAGE_CLEAR_WAIT_MS) {
+                if (BuildConfig.DEBUG) Log.i(TAG, "storage cleared empty=$empty")
+                then()
+            } else {
+                main.postDelayed({ if (!isDestroyed) awaitStorageEmpty(storage, since, done, then) }, STORAGE_POLL_MS)
+            }
+        }
     }
 
     /** 문서를 떠 둔 결과 — 표, 또는 이 화면이 아는 오류(문서가 너무 크면 그 상한 — [limit]). */
@@ -1001,6 +1075,7 @@ class EditorActivity : Activity() {
     }
 
     override fun onDestroy() {
+        liveEditors -= this
         main.removeCallbacks(releaseScreen)
         main.removeCallbacks(backTimeout)
         main.removeCallbacks(positionTimeout)
@@ -1332,6 +1407,16 @@ class EditorActivity : Activity() {
         /** 이 화면이 지은 것(바탕·단추·덮개)을 다시 지어야 하는 설정 바뀜 — 밤 모드·글꼴 크기·굵기·밀도. */
         private const val RESTYLE_CHANGES =
             ActivityInfo.CONFIG_UI_MODE or ActivityInfo.CONFIG_FONT_SCALE or ActivityInfo.CONFIG_FONT_WEIGHT_ADJUSTMENT or ActivityInfo.CONFIG_DENSITY
+
+        /**
+         * 이 프로세스에 떠 있는 편집기 화면들(주 스레드에서만) — 새 문서를 열 때 엔진의 저장소를 비워도 되는지 본다([clearStorageThen]).
+         * 약한 참조라 `onDestroy` 를 거치지 않고 사라진 화면이 남지 않는다.
+         */
+        private val liveEditors: MutableSet<EditorActivity> = java.util.Collections.newSetFromMap(java.util.WeakHashMap())
+
+        /** 저장소를 비운 뒤 그 끝을 기다리는 시간의 상한(ms)과 묻는 간격. 넘기면 그대로 연다. */
+        private const val STORAGE_CLEAR_WAIT_MS = 1_000L
+        private const val STORAGE_POLL_MS = 50L
 
         /** 이 프로세스에서 [sweepOld] 가 지난 프로세스의 것을 치웠는가(주 스레드에서만). */
         private var sweptThisProcess = false

@@ -879,19 +879,8 @@ class DocViewModel(app: Application) : AndroidViewModel(app) {
     /** 단추의 모양 — 판단만(파일을 읽는다 — 입출력 디스패처에서). */
     private fun lockButtonOf(file: File): LockButton? {
         if (TextSaver.placeOf(file.path) != TextSaver.Place.OK) return null
-        return try {
-            FileInputStream(file).use { input ->
-                when (PdfDecryptor.inspect(FileChannelSource(input.channel))) {
-                    PdfDecryptor.Inspection.NotEncrypted -> LockButton.UNLOCKED
-                    PdfDecryptor.Inspection.OpenWithoutPassword -> LockButton.LOCKED_OWNER
-                    PdfDecryptor.Inspection.NeedsPassword -> LockButton.LOCKED_PASSWORD
-                    is PdfDecryptor.Inspection.Unsupported -> LockButton.UNSUPPORTED
-                }
-            }
-        } catch (e: IOException) {
-            null
-        } catch (e: RuntimeException) {
-            null
+        return lockButtonFrom {
+            FileInputStream(file).use { input -> PdfDecryptor.inspect(FileChannelSource(input.channel)) }
         }
     }
 
@@ -1117,3 +1106,28 @@ internal fun failedAfter(failure: OpenFailure, isFile: Boolean, openError: Throw
  * 탐침은 [FileProbe] 한 벌이다 — 압축·만화·이미지 뷰어가 같은 답을 낸다.
  */
 internal fun openErrorOf(file: File): Throwable? = FileProbe.openError(file)
+
+/**
+ * 들여다본 잠금([inspect])을 자물쇠 단추로. **들여다보다 무엇으로 실패하든 단추가 없을 뿐이다** — 깨진 PDF·이상한 xref 는
+ * `IOException`·`RuntimeException` 이고, 해석기가 남이 지은 파일에서 메모리·스택을 다 쓰면 `OutOfMemoryError`·
+ * `StackOverflowError` 다. 뒤의 둘은 `Error` 라 앞의 둘만 잡던 판에서는 코루틴 밖으로 나가 **앱이 죽었다** — 단추 하나를
+ * 정하려다(글 엔진 `PdfDocument` 는 같은 자리에서 그 둘을 잡는다). 취소는 삼키지 않는다.
+ */
+internal fun lockButtonFrom(inspect: () -> PdfDecryptor.Inspection): DocViewModel.LockButton? = try {
+    when (inspect()) {
+        PdfDecryptor.Inspection.NotEncrypted -> DocViewModel.LockButton.UNLOCKED
+        PdfDecryptor.Inspection.OpenWithoutPassword -> DocViewModel.LockButton.LOCKED_OWNER
+        PdfDecryptor.Inspection.NeedsPassword -> DocViewModel.LockButton.LOCKED_PASSWORD
+        is PdfDecryptor.Inspection.Unsupported -> DocViewModel.LockButton.UNSUPPORTED
+    }
+} catch (e: CancellationException) {
+    throw e
+} catch (e: IOException) {
+    null
+} catch (e: RuntimeException) {
+    null
+} catch (e: OutOfMemoryError) {
+    null
+} catch (e: StackOverflowError) {
+    null
+}

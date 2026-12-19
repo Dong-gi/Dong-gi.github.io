@@ -13,6 +13,7 @@ import io.github.donggi.iroiroviewer.model.ExifPrivacy
 import io.github.donggi.iroiroviewer.model.IroDispatchers
 import io.github.donggi.iroiroviewer.model.JpegLayout
 import io.github.donggi.iroiroviewer.model.MetadataLocation
+import io.github.donggi.iroiroviewer.model.PathNames
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -311,18 +312,19 @@ class FileOpEngine(private val media: MediaIndex) {
             // 배치 안에서 **다듬은 이름이 겹치는** 소스를 본다. `a?.txt` 와 `a*.txt` 는
             // 둘 다 `a_.txt` 가 되므로, 덮어쓰기로 오면 두 번째가 첫 번째를 지운다.
             // 사용자는 대상 폴더의 파일 하나를 덮어쓴다고 답했지 **자기가 고른 파일끼리**
-            // 덮어쓰라고 한 적이 없다.
-            val usedNames = HashSet<String>()
+            // 덮어쓰라고 한 적이 없다. 겹침은 [PathNames.collisionKey] 로 잰다 — 공유 저장소(FUSE)와 SD 카드는 대소문자를
+            // 가리지 않아 `IMG_1.JPG` 와 `img_1.jpg` 가 한 자리다(이동이면 첫째가 영영 사라진다). 둘째는 '둘 다 보관' 으로 간다.
+            // '둘 다 보관' 이 지은 새 이름(`a (2).txt`)도 [BatchNames] 에 든다 — 뒤에 오는 같은 이름의 원본이 그것을 덮지 않게.
+            val batch = BatchNames()
             for (s in sources) {
                 currentCoroutineContext().ensureActive()
                 val src = File(s)
                 val name = names?.get(s)
                 val c = when {
                     s in inPlace -> Conflict.KEEP_BOTH
-                    !usedNames.add(name ?: PathRules.sanitize(src.name)) -> Conflict.KEEP_BOTH
-                    else -> conflict
+                    else -> batch.conflictFor(name ?: PathRules.sanitize(src.name), conflict)
                 }
-                val result = transfer(src, dest, move, c, maxDepth, onUnit, name)
+                val result = transfer(src, dest, move, c, maxDepth, onUnit, batch, name)
                 skipped += result.first
                 failed += result.second
             }
@@ -346,6 +348,7 @@ class FileOpEngine(private val media: MediaIndex) {
      * 파일 하나의 실패는 여기서 잡아 세고 넘어간다. 위로 던지는 것은 취소와 [FatalOp] 뿐이다.
      *
      * @param onUnit (경로, 바이트, 파일하나가통째로끝났는가)
+     * @param names [destDir] 에 이 작업이 쓰는 이름들 — 실제로 쓸 이름을 여기 더한다([BatchNames.placed]).
      * @param targetNameOverride 맨 위 항목에만 쓰는 이름([moveAs]). 안쪽 항목은 언제나 자기 이름이다.
      */
     private suspend fun transfer(
@@ -355,6 +358,7 @@ class FileOpEngine(private val media: MediaIndex) {
         conflict: Conflict,
         depth: Int,
         onUnit: (String, Long, Boolean) -> Unit,
+        names: BatchNames,
         targetNameOverride: String? = null,
     ): Pair<Int, Int> {
         currentCoroutineContext().ensureActive()
@@ -386,6 +390,8 @@ class FileOpEngine(private val media: MediaIndex) {
                 Conflict.OVERWRITE -> Unit
             }
         }
+        // 이 이름은 이제 이 작업의 것이다 — '둘 다 보관' 이 지은 `(2)` 를 같은 작업의 다음 항목이 덮지 않는다.
+        names.placed(target.name)
 
         if (srcIsDir) {
             // 폴더 이동은 rename 한 번으로 끝날 수 있다. 같은 볼륨이면 O(1) 이다.
@@ -409,8 +415,12 @@ class FileOpEngine(private val media: MediaIndex) {
                 // 읽을 수 없는 폴더. 빈 대상만 만들어 놓고 '완료' 라고 하면 안 된다.
                 return 0 to 1
             }
+            // 폴더 안의 자식끼리도 같다 — 대소문자를 가리는 원본(앱 폴더·ext4)에서 대소문자를 가리지 않는 대상(공유 저장소·SD)으로
+            // 가면 `a.jpg` 와 `A.jpg` 가 한 자리가 된다. 겹친 둘째는 덮어쓰기를 골랐어도 '둘 다 보관' 이다.
+            val childNames = BatchNames()
             for (child in children) {
-                val r = transfer(child, target, move, conflict, depth - 1, onUnit)
+                val childConflict = childNames.conflictFor(PathRules.sanitize(child.name), conflict)
+                val r = transfer(child, target, move, childConflict, depth - 1, onUnit, childNames)
                 skipped += r.first
                 failed += r.second
             }
@@ -440,9 +450,20 @@ class FileOpEngine(private val media: MediaIndex) {
             return 0 to 1
         }
 
-        if (move && !src.delete()) {
-            // 복사는 됐는데 원본이 안 지워졌다. 데이터는 안전하므로 실패로만 센다.
-            return 0 to 1
+        if (move) {
+            // 볼륨을 넘는 이동(복사 + 지우기). **복사하는 동안 원본이 바뀌었으면 지우지 않는다** — 다른 앱이 그사이 이어 쓴 것은 사본에
+            // 없으므로 지우면 그만큼 영영 사라진다. 처음에 읽은 정체(장치·inode·크기·수정 시각)와 지금 것을 견주고, 다르거나 읽지 못하면
+            // 원본을 두고 그 항목을 실패로 센다. 사본은 남긴다 — 그 순간까지의 내용이 온전히 들어 있고, 지우면 원본과 사본 모두 잃을 길이 생긴다.
+            val after = try {
+                SourceStamp.of(Os.lstat(src.absolutePath))
+            } catch (e: ErrnoException) {
+                null
+            }
+            if (!sourceUnchanged(SourceStamp.of(st), after)) return 0 to 1
+            if (!src.delete()) {
+                // 복사는 됐는데 원본이 안 지워졌다. 데이터는 안전하므로 실패로만 센다.
+                return 0 to 1
+            }
         }
         return 0 to 0
     }
@@ -919,7 +940,43 @@ class FileOpEngine(private val media: MediaIndex) {
         return reserveName(dir, isDirectory = true)?.let { Outcome.Failed(it, name) } ?: Outcome.Done(1, 0, 0)
     }
 
+    /**
+     * 볼륨을 넘는 이동에서 원본의 정체 — 복사 전과 지우기 직전에 `lstat` 으로 읽어 견준다([sourceUnchanged]). 장치·inode 가 다르면 그
+     * 이름에 다른 파일이 들어섰고, 크기·수정 시각(나노초까지)이 다르면 복사하는 동안 누가 고쳤다.
+     */
+    internal data class SourceStamp(val dev: Long, val ino: Long, val size: Long, val mtimeSec: Long, val mtimeNsec: Long) {
+        companion object {
+            fun of(st: android.system.StructStat): SourceStamp =
+                SourceStamp(st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec)
+        }
+    }
+
+    /**
+     * 한 작업이 한 폴더에 쓰는 이름들 — 겹침 열쇠([PathNames.collisionKey] — 대소문자·NFC)로 모은다. 청한 이름([conflictFor])과 실제로 쓴 이름
+     * ([placed] — '둘 다 보관' 이 지은 `(2)` 따위)이 함께 든다. `/x/a.txt`·`/y/A.txt`·`/z/a (2).txt` 를 덮어쓰기로 옮기면 둘째가 `A (2).txt` 가
+     * 되고, 셋째는 그것과 열쇠가 같아 '둘 다 보관' 이다(넣지 않으면 셋째가 둘째를 덮는다).
+     */
+    internal class BatchNames {
+        private val used = HashSet<String>()
+
+        /**
+         * [name] 으로 쓸 항목의 충돌 규칙. 이 작업이 앞서 청했거나 쓴 이름과 열쇠가 같으면 사용자가 무엇을 골랐든 '둘 다 보관' 이다 — 같은 작업의
+         * 두 항목이 서로를 덮지 않는다. 처음 보는 이름이면 [chosen] 그대로. 청한 이름의 열쇠를 더한다.
+         */
+        fun conflictFor(name: String, chosen: Conflict): Conflict =
+            if (used.add(PathNames.collisionKey(name))) chosen else Conflict.KEEP_BOTH
+
+        /** 실제로 쓸 이름의 열쇠를 더한다. */
+        fun placed(name: String) {
+            used.add(PathNames.collisionKey(name))
+        }
+    }
+
     internal companion object {
+
+        /** 원본을 지워도 되는가 — 지우기 직전의 정체([after])를 읽었고 복사 전([before])과 같을 때만. 못 읽었으면(null) 지우지 않는다. */
+        internal fun sourceUnchanged(before: SourceStamp, after: SourceStamp?): Boolean = after != null && before == after
+
         /**
          * 같은 스레드에서 바로 부르는 실행자.
          *

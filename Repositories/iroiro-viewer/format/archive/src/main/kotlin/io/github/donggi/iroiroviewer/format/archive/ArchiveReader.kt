@@ -2,6 +2,7 @@ package io.github.donggi.iroiroviewer.format.archive
 
 import io.github.donggi.iroiroviewer.format.FormatId
 import io.github.donggi.iroiroviewer.safety.ArchivePath
+import io.github.donggi.iroiroviewer.safety.EntryBudget
 import io.github.donggi.iroiroviewer.safety.ParseLimitExceededException
 import java.io.IOException
 import java.io.InputStream
@@ -379,6 +380,9 @@ internal class ProbeLimitException : IOException("판별이 입력 상한을 넘
  * - **아카이브 상한**(`maxTotalOutput`·`maxEntries`) — 한 번 넘으면 **그 뒤 전부가
  *   반드시 넘는다.** 항목 실패로 세면 9,999번을 더 시도하고 9,999개의 실패를 보고한다.
  *   그래서 위로 던져 그 자리에서 끝낸다.
+ * - **solid 의 건너뛰기**(`maxSkippedOutput` — [EntryBudget.SKIPPED_LIMIT], [SolidSkip]) — 총량과 같은 꼴의 합이다. 한 번 넘으면
+ *   뒤 항목에 닿으려면 그보다 더 풀어야 한다. 건너뛰는 항목의 압축비는 여기 들지 않는다 — 그 항목만 그만 읽는다
+ *   ([SolidSkip.overRatio]).
  */
 internal fun ParseLimitExceededException.isFatalForArchive(): Boolean =
-    limitName == "maxTotalOutput" || limitName == "maxEntries"
+    limitName == "maxTotalOutput" || limitName == "maxEntries" || limitName == EntryBudget.SKIPPED_LIMIT

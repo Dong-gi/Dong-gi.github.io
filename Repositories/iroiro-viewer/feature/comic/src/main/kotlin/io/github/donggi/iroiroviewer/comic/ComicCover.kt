@@ -28,13 +28,14 @@ object ComicCover : CoverBytes {
      *
      * - 엔트리 하나 **8 MiB**: 정상 만화 쪽은 몇 MB다. 넘으면 표지를 포기하고 종류
      *   배지로 남긴다 — 목록 한 칸을 위해 더 풀 이유가 없다.
-     * - 총량 **64 MiB**: solid 아카이브에서 표지에 닿기까지 푸는 양의 상한이다.
-     *   표지가 아카이브 뒤쪽에 있는 이상한 파일에서 값이 무한정 늘지 않게 한다.
+     * - 총량·건너뛰기 **64 MiB**: 건너뛰기(`maxSkippedOutput`)가 solid 아카이브에서 표지에 닿기까지 풀어서 버리는 양의
+     *   상한이다. 표지가 아카이브 뒤쪽에 있는 이상한 파일에서 값이 무한정 늘지 않게 한다.
      * - 시간 **10초**: 목록을 스크롤하는 동안 도는 작업이다. 기본 30초는 너무 길다.
      */
     private val LIMITS = ParseLimits.DEFAULT.copy(
         maxSingleOutput = 8L * 1024 * 1024,
         maxTotalOutput = 64L * 1024 * 1024,
+        maxSkippedOutput = 64L * 1024 * 1024,
         openTimeoutMs = 10_000,
     )
 

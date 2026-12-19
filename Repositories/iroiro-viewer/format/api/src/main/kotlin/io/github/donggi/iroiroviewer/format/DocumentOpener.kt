@@ -111,6 +111,12 @@ class UnsupportedFeatures {
         const val SCRIPT = "스크립트"
         const val FRAME = "프레임"
         const val REMOTE_REFERENCE = "바깥을 가리키는 참조"
+
+        /**
+         * 위생기가 모르는 문자 참조(`&이름;`)가 든 주소·스타일. 브라우저가 무엇으로 풀지 몰라 버린다 — 바깥 주소였다는 뜻이 아니다
+         * ([REMOTE_REFERENCE] 와 가른다).
+         */
+        const val UNKNOWN_CHAR_REFERENCE = "알아보지 못한 문자 참조"
         const val EVENT_HANDLER = "이벤트 처리기"
         const val FORM = "입력 양식"
     }

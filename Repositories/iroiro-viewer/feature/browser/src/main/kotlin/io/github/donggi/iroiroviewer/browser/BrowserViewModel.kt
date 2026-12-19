@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -446,17 +447,19 @@ class BrowserViewModel(
      * 사진 한 장에 찍힌 좌표는 집 주소이기도 하다. 공유가 기본으로 그것을 함께 보내는
      * 것은 사용자가 동의한 적 없는 일이고, 받는 쪽도 대개 원하지 않는다.
      *
-     * 사본은 앱 캐시의 `share/` 에 둔다 — 공유가 끝나면 시스템이 치우게 두고, 공유 대상
+     * 사본은 앱 캐시의 `share/clean/<무작위>/` 에 둔다(`ShareCleanCopies` — 공유마다 따로, 한 시간 뒤 치운다). 공유 대상
      * 앱에는 `FileProvider` 로 **이 인텐트에만, 읽기만** 준다.
      */
     fun shareSanitized(context: android.content.Context, path: String, onFailed: () -> Unit) {
         viewModelScope.launch {
             val src = java.io.File(path)
-            val copy = io.github.donggi.iroiroviewer.ui.image.ExifReader.sanitizedCopy(
-                src,
-                io.github.donggi.iroiroviewer.io.ShareHelper.shareDir(getApplication()),
-            )
+            // 공유마다 따로 된 자리(`share/clean/<무작위>`) — 같은 이름의 앞 사본을 덮지도, 실패할 때 지우지도 않는다. 한 시간 뒤 치운다.
+            val slot = withContext(IroDispatchers.io) {
+                io.github.donggi.iroiroviewer.io.ShareCleanCopies.newSlot(getApplication())
+            }
+            val copy = slot?.let { io.github.donggi.iroiroviewer.ui.image.ExifReader.sanitizedCopy(src, it) }
             if (copy == null) {
+                if (slot != null) withContext(NonCancellable + IroDispatchers.io) { slot.deleteRecursively() }
                 // **누른 그 자리(뷰어)에서 말한다** — 파일 목록의 오류 칸에 넣으면 뷰어에서는 반응이 없고, 다른 앱에서
                 // 받은 사진이면 파일 목록이 없어 아예 뜨지 않는다. 문장은 그것을 아는 뷰어가 고른다.
                 onFailed()

@@ -12,8 +12,9 @@ package io.github.donggi.iroiroviewer.format.html
  * ## 모르는 이름은 '모른다' 고 말한다
  *
  * HTML 의 이름 참조는 2,000개가 넘는다. 표를 통째로 들지 않는다 — 여기 있는 것은 CSS·주소의 문법에 쓰이는 ASCII 기호 전부와
- * 글에 흔한 것뿐이다. **표에 없는 이름이 남으면 [Decoded.unknown]** 이고, 그 글을 CSS 로 믿을 수 없다(브라우저가 무엇으로 풀지
- * 우리가 모른다). 부르는 쪽이 그 속성을 버린다.
+ * 글에 흔한 기호, 그리고 HTML 4 의 라틴 문자(`eacute` 등 — 파일 이름에 흔하다)다. **표에 없는 이름이 남으면 [Decoded.unknown]**
+ * 이고, 그 글을 CSS·주소로 믿을 수 없다(브라우저가 무엇으로 풀지 우리가 모른다). 부르는 쪽이 그 속성을 버리고 '알아보지 못한 문자
+ * 참조' 로 센다(`UnsupportedFeatures.UNKNOWN_CHAR_REFERENCE`).
  *
  * 숫자 참조는 언제나 푼다(`;` 가 없어도 — 명세). `;` 없는 이름은 명세의 옛 이름 가운데 CSS 에 뜻이 있는 넷(`amp`·`lt`·`gt`·
  * `quot`, 대문자 포함)만, 뒤에 영문·숫자·`=` 가 오지 않을 때만 푼다(속성 안의 `&copy=2` 는 질의다 — 명세가 그렇게 둔다).
@@ -179,5 +180,16 @@ object CharRefs {
         "sup3" to "³", "ordf" to "ª", "ordm" to "º", "not" to "¬", "macr" to "¯",
         "acute" to "´", "cedil" to "¸", "uml" to "¨", "brvbar" to "¦", "tilde" to "˜",
         "circ" to "ˆ", "lrm" to "\u200E", "rlm" to "\u200F",
+        // 라틴 문자(HTML 4 의 Latin-1 글자와 그 밖 여섯) — 파일 이름에 흔하다(`caf&eacute;.html`).
+        "Agrave" to "À", "Aacute" to "Á", "Acirc" to "Â", "Atilde" to "Ã", "Auml" to "Ä", "Aring" to "Å", "AElig" to "Æ",
+        "Ccedil" to "Ç", "Egrave" to "È", "Eacute" to "É", "Ecirc" to "Ê", "Euml" to "Ë", "Igrave" to "Ì", "Iacute" to "Í",
+        "Icirc" to "Î", "Iuml" to "Ï", "ETH" to "Ð", "Ntilde" to "Ñ", "Ograve" to "Ò", "Oacute" to "Ó", "Ocirc" to "Ô",
+        "Otilde" to "Õ", "Ouml" to "Ö", "Oslash" to "Ø", "Ugrave" to "Ù", "Uacute" to "Ú", "Ucirc" to "Û", "Uuml" to "Ü",
+        "Yacute" to "Ý", "THORN" to "Þ", "szlig" to "ß", "agrave" to "à", "aacute" to "á", "acirc" to "â", "atilde" to "ã",
+        "auml" to "ä", "aring" to "å", "aelig" to "æ", "ccedil" to "ç", "egrave" to "è", "eacute" to "é", "ecirc" to "ê",
+        "euml" to "ë", "igrave" to "ì", "iacute" to "í", "icirc" to "î", "iuml" to "ï", "eth" to "ð", "ntilde" to "ñ",
+        "ograve" to "ò", "oacute" to "ó", "ocirc" to "ô", "otilde" to "õ", "ouml" to "ö", "oslash" to "ø", "ugrave" to "ù",
+        "uacute" to "ú", "ucirc" to "û", "uuml" to "ü", "yacute" to "ý", "thorn" to "þ", "yuml" to "ÿ", "OElig" to "Œ",
+        "oelig" to "œ", "Scaron" to "Š", "scaron" to "š", "Yuml" to "Ÿ", "fnof" to "ƒ",
     )
 }

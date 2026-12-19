@@ -22,6 +22,16 @@ class EntryBudget(private val limits: ParseLimits = ParseLimits.DEFAULT) {
     var totalOutput: Long = 0L
         private set
 
+    /** solid 에서 건너뛰느라 풀어서 버린 바이트([addSkipped]). [totalOutput] 과 따로 센다. */
+    var skippedOutput: Long = 0L
+        private set
+
+    /** 엔트리 수 상한. 목록을 세는 쪽이 어디서 멈출지 정한다(`ZipEntryCount`). */
+    val maxEntries: Int get() = limits.maxEntries
+
+    /** 건너뛰기 상한. 라이브러리가 계측 밖에서 풀 양을 미리 견줄 때 쓴다(7z·RAR 의 `open`). */
+    val maxSkippedOutput: Long get() = limits.maxSkippedOutput
+
     /** 목록을 만들기 전에 개수를 먼저 본다. 라이브러리가 전부 올린 뒤에 세면 늦다. */
     fun checkEntryCount(declared: Int) {
         if (declared > limits.maxEntries) {
@@ -43,10 +53,8 @@ class EntryBudget(private val limits: ParseLimits = ParseLimits.DEFAULT) {
     }
 
     /**
-     * 실제로 만들어 낸 바이트를 더한다. 선언된 크기가 아니라 읽은 바이트다.
-     *
-     * 예외: 라이브러리가 우리 스트림 밖에서 푸는 양(solid 아카이브에서 앞 엔트리를
-     * 건너뛰며 해제하는 분량)은 셀 방법이 없어 **선언 크기로 미리 계상**한다.
+     * 실제로 만들어 낸 바이트를 더한다. 선언된 크기가 아니라 읽은 바이트다. solid 에서 건너뛰며
+     * 버리는 양은 여기가 아니라 [addSkipped] 다.
      */
     fun addOutput(bytes: Long) {
         if (bytes <= 0) return
@@ -59,9 +67,27 @@ class EntryBudget(private val limits: ParseLimits = ParseLimits.DEFAULT) {
         }
     }
 
-    /** 새 작업을 시작한다. 엔트리 수는 그대로 두고 출력 총량만 되돌린다. */
+    /**
+     * solid 아카이브에서 고른 항목에 닿으려고 **풀어서 버린** 바이트를 더한다 — 작업량이다([ParseLimits.maxSkippedOutput]).
+     * 디스크에도 힙에도 남지 않으므로 [totalOutput] 과 따로 센다. 라이브러리가 우리 스트림 밖에서 풀 양(7z 가 마저
+     * 흘려보낼 나머지, junrar 가 건너뛰는 항목)은 셀 방법이 없어 **선언 크기로 미리** 더한다. 넘치지 않게 `Long.MAX_VALUE`
+     * 에서 멈춘다.
+     */
+    fun addSkipped(bytes: Long) {
+        if (bytes <= 0) return
+        skippedOutput = if (skippedOutput > Long.MAX_VALUE - bytes) Long.MAX_VALUE else skippedOutput + bytes
+        if (skippedOutput > limits.maxSkippedOutput) {
+            throw ParseLimitExceededException(
+                SKIPPED_LIMIT,
+                "건너뛰며 ${skippedOutput}바이트를 푼다 (상한 ${limits.maxSkippedOutput})",
+            )
+        }
+    }
+
+    /** 새 작업을 시작한다. 엔트리 수는 그대로 두고 출력 총량과 건너뛴 양만 되돌린다. */
     fun resetOutput() {
         totalOutput = 0L
+        skippedOutput = 0L
     }
 
     /**
@@ -100,6 +126,11 @@ class EntryBudget(private val limits: ParseLimits = ParseLimits.DEFAULT) {
             ratio = compressedBytes?.let { RatioGuard(limits, it) },
             onProduced = ::addOutput,
         )
+
+    companion object {
+        /** [addSkipped] 가 던지는 상한 이름. 아카이브 전체를 끝내는 상한이다(`isFatalForArchive`). */
+        const val SKIPPED_LIMIT = "maxSkippedOutput"
+    }
 }
 
 /**

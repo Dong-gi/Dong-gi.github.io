@@ -72,6 +72,8 @@ class IroiroApp : Application() {
         io.github.donggi.iroiroviewer.io.IncomingFiles.purgeStaleLater(this)
         // 묶어 보내기의 ZIP 도 — 놓은 지 한 시간 지난 것(`ShareZips`). 받는 앱이 언제 다 읽는지 모르므로 곧바로 지우지 않았다.
         io.github.donggi.iroiroviewer.io.ShareZips.purgeStaleLater(this)
+        // 뷰어의 '메타데이터 제거하고 공유' 사본도 같은 수명이다(`ShareCleanCopies` — 옛 판이 `share/` 바로 아래 남긴 사본까지).
+        io.github.donggi.iroiroviewer.io.ShareCleanCopies.purgeStaleLater(this)
     }
 
     private companion object {

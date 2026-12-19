@@ -200,11 +200,13 @@ class ZipArchiveReader(
      * ZIP 이 **스스로 적어 둔** 엔트리 수를 보고 거른다.
      *
      * **상계로는 '너무 많다' 를 판정할 수 없다**([ZipEntryCount] 머리말). 그래서 EOCD 에 적힌
-     * 수를 읽는다. 못 읽으면 검사하지 않는다 — EOCD 가 없는 파일은
-     * commons-compress 도 열지 못하므로 그쪽에서 실패한다.
+     * 수를 읽고, 라이브러리가 읽을 중앙 목록의 레코드를 상한 + 1 까지 실제로 센다(적힌 수만 속인 파일 — 그 머리말).
+     * 주석 길이가 맞지 않는 EOCD(끝에 바이트가 붙은 ZIP)라도 라이브러리가 쓰는 끝에서 가장 가까운 서명으로 센다. 검사하지 않는
+     * 것은 끝 64 KiB 안에 EOCD 서명이 아예 없을 때뿐이고, 그런 파일은 commons-compress 도 'Archive is not a ZIP archive' 로 열지
+     * 않는다(1.28.0 `positionAtEndOfCentralDirectoryRecord`).
      */
     private fun checkDeclaredEntryCount(source: DocumentSource) {
-        val declared = ZipEntryCount.read(source) ?: return
+        val declared = ZipEntryCount.read(source, budget.maxEntries) ?: return
         val clamped = if (declared > Int.MAX_VALUE) Int.MAX_VALUE else declared.toInt()
         budget.checkEntryCount(clamped)
     }

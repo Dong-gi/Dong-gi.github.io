@@ -24,9 +24,21 @@ class BidiNamesTest {
             val name = PathRules.sanitize("a" + c + "b.txt")
             assertEquals("a_b.txt", name, "U+%04X".format(c.code))
         }
-        // 확장자가 바뀌지 않고, 다른 글자(한글·아랍 글자·잇는 글자)는 그대로다.
-        val keep = "보고서 " + Char(0x0627) + "👍🏽" + Char(0x200D) + ".pdf"
+        // 확장자가 바뀌지 않고, 다른 글자(한글·아랍 글자·이모지를 잇는 ZWJ)는 그대로다.
+        val keep = "보고서 " + Char(0x0627) + "👍🏽 👨" + Char(0x200D) + "👩.pdf"
         assertEquals(keep, PathRules.sanitize(keep))
+    }
+
+    /** 보이지 않거나 빈칸처럼 보이는 글자(C1·줄 나눔·폭 없는 빈칸·BOM·한글 채움 글자·아무것도 잇지 않는 ZWJ)도 `_` 로. */
+    @Test
+    fun 보이지_않는_글자도_밑줄로_바꾼다() {
+        for (code in listOf(0x0085, 0x009B, 0x2028, 0x2029, 0x200B, 0xFEFF, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x200C, 0x200D)) {
+            assertEquals("a_b.txt", PathRules.sanitize("a" + Char(code) + "b.txt"), "U+%04X".format(code))
+        }
+        // 점 앞의 ZWJ — 'photo.jpg' 와 똑같아 보이는 다른 이름을 짓지 않는다.
+        assertEquals("photo_.jpg", PathRules.sanitize("photo" + Char(0x200D) + ".jpg"))
+        // 받은 사본의 이름도.
+        assertEquals("a_b.pdf", IncomingFiles.nameFor("a" + Char(0x200B) + "b.pdf", "application/pdf") { null })
     }
 
     @Test

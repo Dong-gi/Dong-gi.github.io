@@ -83,6 +83,10 @@ object ExifReader {
      * HEIC 를 JPEG 으로 바꾸는 일**이라 하지 않는다. 화면이 "이 형식은 제거할 수 없습니다"
      * 로 정확히 끝낸다.
      *
+     * [destDir] 는 **이 사본 하나만의 빈 자리**여야 한다(`core:io` 의 `ShareCleanCopies.newSlot` — `share/clean/<무작위>`). 사본은 원래 이름으로
+     * 그 안에 쓰고, 실패하면 그 사본만 지운다 — 여럿이 나눠 쓰는 폴더를 주면 같은 이름의 앞 사본을 덮고, 실패할 때 그것을 지운다(옛 판이 그랬다).
+     * 자리를 치우는 일은 부른 쪽이 한다(`core:ui` 는 `core:io` 를 보지 못한다).
+     *
      * @return 정제된 사본. 만들 수 없으면 null.
      */
     suspend fun sanitizedCopy(src: File, destDir: File): File? = withContext(IroDispatchers.io) {

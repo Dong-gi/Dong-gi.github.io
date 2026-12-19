@@ -15,6 +15,7 @@ import io.github.donggi.iroiroviewer.io.Iro
 import io.github.donggi.iroiroviewer.io.MediaIndex
 import io.github.donggi.iroiroviewer.io.PathRules
 import io.github.donggi.iroiroviewer.model.IroDispatchers
+import io.github.donggi.iroiroviewer.model.PathNames
 import io.github.donggi.iroiroviewer.safety.ArchivePath
 import io.github.donggi.iroiroviewer.safety.EntryBudget
 import io.github.donggi.iroiroviewer.safety.ParseLimitExceededException
@@ -244,7 +245,11 @@ class ArchiveExtractEngine(private val context: Context) : ExtractSupport.Runner
 
         private val dirs = HashMap<String, DirState>()
 
-        /** 이 배치 안에서 이미 쓴 목표 경로. 다듬은 이름이 겹치면 둘 다 보관으로 돌린다. */
+        /**
+         * 이 배치 안에서 이미 쓴 목표 경로의 겹침 열쇠([PathNames.collisionKey]). 다듬은 이름이 겹치면 둘 다 보관으로 돌린다 — 덮어쓰기를 골랐어도.
+         * 대소문자·조합형만 다른 두 항목(`IMG_1.JPG`·`img_1.jpg`)도 겹친 것으로 본다. 공유 저장소(FUSE)와 SD 카드는 그 둘을 한 자리로 보아,
+         * 덮어쓰기면 같은 아카이브의 둘째가 첫째를 지웠다.
+         */
         private val usedPaths = HashSet<String>()
 
         private var pending: AtomicFileWriter.Pending? = null
@@ -320,7 +325,7 @@ class ArchiveExtractEngine(private val context: Context) : ExtractSupport.Runner
                     counters.failed++
                     return null
                 }
-                !usedPaths.add(target.absolutePath) -> nextAvailable(target) ?: run {
+                !usedPaths.add(PathNames.collisionKey(target.absolutePath)) -> nextAvailable(target) ?: run {
                     counters.failed++
                     return null
                 }
@@ -334,7 +339,7 @@ class ArchiveExtractEngine(private val context: Context) : ExtractSupport.Runner
                 }
                 else -> target
             }
-            usedPaths += finalTarget.absolutePath
+            usedPaths += PathNames.collisionKey(finalTarget.absolutePath)
 
             return try {
                 pendingTarget = finalTarget

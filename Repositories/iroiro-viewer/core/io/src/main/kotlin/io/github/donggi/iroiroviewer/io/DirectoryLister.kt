@@ -104,7 +104,7 @@ object DirectoryLister {
                     val name = child.fileName?.toString() ?: continue
                     // 우리 휴지통은 목록에 내보내지 않는다. 휴지통 화면으로만 들어가야
                     // UUID 이름의 파일을 사용자가 직접 보고 혼란스러워하지 않는다.
-                    if (name == TrashStore.DIR_NAME) continue
+                    if (name.equals(TrashStore.DIR_NAME, ignoreCase = true)) continue
                     val isHidden = name.startsWith('.')
                     if (isHidden) hidden++
                     if (isHidden && !showHidden) continue

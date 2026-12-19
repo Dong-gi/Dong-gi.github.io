@@ -147,12 +147,35 @@ class RarArchiveReader(
         require(entry.isReadable) { "읽을 수 없는 항목이다" }
         val header = raw.getOrNull(entry.index)
             ?: throw ParseLimitExceededException("index", "없는 엔트리")
+        checkSkipCost(header)
         val stream = archive.getInputStream(header)
         // **junrar 의 읽는 스트림은 실패를 삼킨다.** 해제가 다른 스레드에서 돌다 `RarException`
         // (틀린 암호·CRC)을 만나면 잡아 버리고 파이프만 닫는다 — 우리 쪽에는 멀쩡한 끝(EOF)으로
         // 보인다(소스로 확인). 적힌 크기보다 먼저 끝나면 실패로 돌린다.
         val exact = if (header.fullUnpackSize > 0) ExactLengthStream(stream, header.fullUnpackSize) else stream
         return budget.guard(exact, header.fullPackSize)
+    }
+
+    /**
+     * solid RAR 에서 [header] 앞 항목들을 건너뛰는 비용을 **열기 전에** 본다. `getInputStream` 도 안에서 `extractFile` 을 부르므로 앞
+     * 항목들을 `skipFile` 로 계측 밖에서 푼다. 지난번에 어디까지 풀었는지(junrar 의 `lastProcessedFileIndex`)는 다른 스레드의 읽기가
+     * 바꿀 수 있어 **처음부터** 센다 — 상계다. 합이 건너뛰기 상한(`maxSkippedOutput`)을 넘으면 스트림을 돌려주지 않는다(7z 의
+     * `open` 과 같은 검사). 처음부터 세므로 앞 항목들의 합이 상한을 넘는 뒤 항목은 이 길로는 늘 열리지 않는다 — 순차 추출은
+     * 지난번 뒤부터만 센다.
+     */
+    private fun checkSkipCost(header: FileHeader) {
+        val mainSolid = runCatching { archive.mainHeader?.isSolid == true }.getOrDefault(false)
+        if (!mainSolid && !header.isSolid) return
+        val headers = archive.fileHeaders
+        val position = headers.indexOfFirst { it === header }
+        if (position <= 0) return
+        val cost = SolidSkip.costOf(headers.subList(0, position).map { it.fullUnpackSize })
+        if (cost > budget.maxSkippedOutput) {
+            throw ParseLimitExceededException(
+                EntryBudget.SKIPPED_LIMIT,
+                "이 항목에 닿으려면 ${cost}바이트를 풀어야 한다 (상한 ${budget.maxSkippedOutput})",
+            )
+        }
     }
 
     /**
@@ -236,26 +259,43 @@ class RarArchiveReader(
         // junrar 는 항목마다 소비한 입력을 주지 않는다. 끝난 항목의 **선언 압축 크기**를 더한다 — 분모도 같은 값의
         // 합이라([inputBytesFor]) 진행 바는 항목 단위로 뛰지만 끝에서 맞는다.
         var consumedBefore = 0L
+        val headers = archive.fileHeaders
+        val skips = SolidSkipPlan(headers.size)
+        val at = java.util.IdentityHashMap<FileHeader, Int>(headers.size).apply {
+            headers.forEachIndexed { i, h -> put(h, i) }
+        }
+        val mainSolid = runCatching { archive.mainHeader?.isSolid == true }.getOrDefault(false)
         for (entry in entries) {
             val header = raw.getOrNull(entry.index) ?: continue
             val out = sink.begin(entry) ?: continue
             val counting = CountingInterruptibleStream(out)
             var failure: Throwable? = null
+            val position = at[header] ?: -1
             try {
+                // **junrar 가 건너뛸 앞 항목들을 먼저 본다.** solid 면 `extractFile` 이 지난번 항목 뒤부터 이 항목 앞까지를
+                // `skipFile`(널 스트림으로 해제)로 지나간다 — 계측 밖이고 취소도 닿지 않는다. 그 선언 크기의 합을 건너뛰기
+                // 합에 미리 더한다(넘으면 `maxSkippedOutput` — [SolidSkip]). 풀기의 총량(여유 공간)에는 세지 않는다 — 디스크에
+                // 쓰지 않는 바이트다.
+                if (position >= 0 && (mainSolid || header.isSolid)) {
+                    budget.addSkipped(SolidSkip.costOf(skips.before(position).map { headers[it].fullUnpackSize }))
+                }
                 // 압축 입력 크기를 상수로 준다. junrar 는 엔트리별 소비 바이트를 주지 않는다.
                 budget.guard(counting, header.fullPackSize.takeIf { it > 0 }?.let { { it } }).use { guarded ->
                     archive.extractFile(header, guarded)
                 }
+                if (position >= 0) skips.done(position)
             } catch (t: Throwable) {
                 if (t is java.io.InterruptedIOException) throw t
                 // 아카이브 전체를 무효로 만드는 상한은 항목 실패로 세지 않는다.
                 if (t is ParseLimitExceededException && t.isFatalForArchive()) throw t
-                // junrar 는 우리 스트림의 예외를 자기 예외로 감싸 던진다. 인터럽트가
-                // 그렇게 묻히면 취소가 '실패' 로 보고되므로 원인을 벗겨 본다.
+                // junrar 는 우리 스트림의 예외를 자기 예외로 감싸 던진다(`RarException`). 인터럽트가 그렇게 묻히면 취소가
+                // '실패' 로 보고되고, 우리 출력 가드가 던진 아카이브 상한(총량 — 디스크가 찰 것이다)이 묻히면 항목마다 같은
+                // 실패를 되풀이하므로 원인을 벗겨 본다.
                 var cause: Throwable? = t.cause
                 var hop = 0
                 while (cause != null && hop < 4) {
                     if (cause is java.io.InterruptedIOException) throw cause
+                    if (cause is ParseLimitExceededException && cause.isFatalForArchive()) throw cause
                     cause = cause.cause
                     hop++
                 }

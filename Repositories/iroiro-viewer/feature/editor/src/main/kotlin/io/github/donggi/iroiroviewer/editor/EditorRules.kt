@@ -33,6 +33,13 @@ object EditorRules {
         return !ownerOf(bare).equals(ownPackage, ignoreCase = true)
     }
 
+    /**
+     * 새 문서를 열기 전에 엔진의 웹 저장소(localStorage·IndexedDB·쿠키)를 비우는가 — 같은 프로세스에 **살아 있는 다른 편집기**([othersOpen])가
+     * 없을 때만. 편집기의 쪽은 모두 같은 가짜 출처라 저장소를 나눠 쓴다 — 다른 문서가 떠 있는 동안 비우면 그 편집기의 쪽이 쓰던 것을 밑에서
+     * 잃는다. 그때는 비우지 않고 연다 — 그렇게 연 문서는 앞 문서가 남긴 것을 읽을 수 있다(남은 틈이다. 다음에 혼자 여는 문서가 비운다).
+     */
+    fun clearsStorageOnOpen(othersOpen: Int): Boolean = othersOpen == 0
+
     /** 쪽이 문서를 열지 못한 까닭 — `open-failed` 의 `reason`(어댑터가 싣는다). 모르는 글은 [OTHER]. */
     enum class OpenFailure {
         /** 암호 물음을 닫았다 — 다시 열면 엔진이 다시 묻는다. 그래서 주 단추가 '다시 열기' 다. */

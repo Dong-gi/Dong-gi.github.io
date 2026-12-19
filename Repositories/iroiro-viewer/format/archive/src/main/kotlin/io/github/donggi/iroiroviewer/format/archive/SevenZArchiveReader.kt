@@ -5,6 +5,7 @@ import io.github.donggi.iroiroviewer.format.FormatId
 import io.github.donggi.iroiroviewer.safety.EntryBudget
 import io.github.donggi.iroiroviewer.safety.ParseLimitExceededException
 import io.github.donggi.iroiroviewer.safety.ParseLimits
+import io.github.donggi.iroiroviewer.safety.RatioGuard
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -19,10 +20,12 @@ import java.io.InterruptedIOException
  * `read()` 안에서 `IOUtils.skip(stream, Long.MAX_VALUE)` 로 앞 엔트리를 통째로 흘려보낸다.
  * 그 바이트는 [EntryBudget] 에 한 번도 잡히지 않는다.
  *
- * 그래서 두 가지를 한다.
- * 1. **열기 전에 비용을 본다** — 건너뛸 엔트리들의 선언 크기 합이 총량 상한을 넘으면
+ * 그래서 세 가지를 한다.
+ * 1. **열기 전에 비용을 본다** — 건너뛸 엔트리들의 선언 크기 합이 건너뛰기 상한(`maxSkippedOutput`)을 넘으면
  *    스트림을 돌려주지 않는다. 실제 해제량은 그 선언 크기로 묶이므로 이것이 상계다.
- * 2. **인터럽트를 검사한다** — `read()` 한 번이 오래 걸리는 동안 코루틴 취소가 닿을 길이
+ * 2. **순차 추출에서 건너뛰는 엔트리는 우리가 읽어 버린다** — 그 양을 총량이 아니라 건너뛰기 합에 센다([SolidSkip]).
+ *    도중에 끝난 항목의 나머지(라이브러리가 흘려보낼 것)는 선언 크기로 더한다.
+ * 3. **인터럽트를 검사한다** — `read()` 한 번이 오래 걸리는 동안 코루틴 취소가 닿을 길이
  *    그것뿐이다. 호출자는 `runInterruptible { }` 안에서 읽어야 한다.
  */
 class SevenZArchiveReader(
@@ -232,12 +235,12 @@ class SevenZArchiveReader(
         require(entry.isReadable) { "읽을 수 없는 항목이다" }
 
         // 건너뛰게 될 해제 비용을 먼저 본다. 실제 해제량은 선언 크기로 묶이므로
-        // 이 합이 상계다. 넘으면 스트림을 아예 돌려주지 않는다.
-        val skipCost = entries.take(entry.index).sumOf { it.declaredSize.coerceAtLeast(0L) }
-        if (skipCost > limits.maxTotalOutput) {
+        // 이 합이 상계다. 넘으면 스트림을 아예 돌려주지 않는다. 견주는 것은 건너뛰기 상한이다([SolidSkip]).
+        val skipCost = SolidSkip.costOf(entries.take(entry.index).map { it.declaredSize })
+        if (skipCost > limits.maxSkippedOutput) {
             throw ParseLimitExceededException(
-                "maxTotalOutput",
-                "이 항목에 닿으려면 ${skipCost}바이트를 풀어야 한다 (상한 ${limits.maxTotalOutput})",
+                EntryBudget.SKIPPED_LIMIT,
+                "이 항목에 닿으려면 ${skipCost}바이트를 풀어야 한다 (상한 ${limits.maxSkippedOutput})",
             )
         }
 
@@ -272,7 +275,8 @@ class SevenZArchiveReader(
      * 건너뛰는 엔트리도 **우리가 읽어서 버린다.** 읽지 않고 `nextEntry` 로 넘어가면
      * commons-compress 가 나중 엔트리의 첫 `read` 안에서 한꺼번에 흘려보내는데,
      * 그 바이트는 [EntryBudget] 에 한 번도 잡히지 않는다 — 압축폭탄이 계측 밖으로 샌다.
-     * 드레인은 [budget] 이 감싼 스트림으로 하므로 상한이 그대로 걸린다.
+     * 드레인은 건너뛰기 합([EntryBudget.addSkipped])에 묶이고 넘으면 아카이브를 끝낸다. 압축비([SolidSkip.overRatio])를 넘으면
+     * 그 항목만 그만 읽는다.
      */
     override fun extractSequentially(sink: EntrySink) {
         val file = openFile()
@@ -298,36 +302,49 @@ class SevenZArchiveReader(
                     continue
                 }
 
-                val guarded = budget.guard(SevenZEntryStream(file, owned = false)) { spentNow() }
                 val out = sink.begin(entry)
                 if (out == null) {
-                    // 고르지 않은 엔트리. solid 라 **어차피 풀린다** — 우리가 읽어 버려야
-                    // 그 양이 예산에 잡힌다.
+                    // 고르지 않은 엔트리. solid 라 **어차피 풀린다** — 우리가 읽어 버려야 그 양이 예산에 잡히고 취소도 닿는다.
+                    // 버리는 양은 총량이 아니라 건너뛰기 합(`maxSkippedOutput`)에 센다([SolidSkip]) — 디스크에 쓰지 않으므로
+                    // 풀기의 총량(여유 공간)에 셀 까닭이 없다. 항목 상한은 걸지 않는다 — 끝까지 읽어 버려야 라이브러리가
+                    // 계측 밖에서 흘려보낼 나머지가 남지 않는다. 압축비를 넘으면 그 항목만 그만 읽고 나머지를 미리 센다
+                    // ([SolidSkip.overRatio]) — 보지 않으면 몇 KB 폭탄이 패스마다 건너뛰기 상한까지 풀리고, 아카이브를 끝내면
+                    // 0 이 많은 정상 항목 하나 뒤가 전부 막힌다.
                     //
-                    // **여기에도 try 가 필요하다.** 건너뛰는 엔트리가 폭탄이면
-                    // `maxSingleOutput` 이 여기서 터지는데, 그것은 그 항목 하나의 상한이지
-                    // 아카이브를 무효로 만드는 상한이 아니다. 막지 않으면 **고르지도 않은
-                    // 엔트리 하나가 패스 전체를 죽인다** — 만화 뷰어는 창 밖의 쪽을 전부
-                    // 이 길로 지나므로 그 확률이 낮지 않다.
+                    // **여기에도 try 가 필요하다.** 건너뛰는 엔트리가 깨졌으면 여기서 터지는데, 그것은 그 항목 하나의 일이다.
+                    // 막지 않으면 **고르지도 않은 엔트리 하나가 패스 전체를 죽인다** — 만화 뷰어는 창 밖의 쪽을 전부 이 길로
+                    // 지나므로 그 확률이 낮지 않다. 대신 라이브러리가 마저 흘려보낼 양(선언 크기 − 읽은 양)을 미리 더한다.
+                    val skipping = SevenZEntryStream(file, owned = false)
+                    val ratio = RatioGuard(limits) { spentNow() }
+                    var drained = 0L
                     try {
                         while (true) {
                             if (Thread.currentThread().isInterrupted) {
                                 throw java.io.InterruptedIOException("푸는 중에 중단되었다")
                             }
-                            if (guarded.read(drain) < 0) break
+                            val n = skipping.read(drain)
+                            if (n < 0) break
+                            drained += n
+                            budget.addSkipped(n.toLong())
                             sink.consumed(consumedBefore + spentNow())
+                            if (SolidSkip.overRatio(ratio, drained)) {
+                                budget.addSkipped(SolidSkip.remainderOf(entry.declaredSize, drained))
+                                break
+                            }
                         }
                     } catch (t: Throwable) {
                         if (t is java.io.InterruptedIOException) throw t
                         if (t is ParseLimitExceededException && t.isFatalForArchive()) throw t
                         // 건너뛰는 중의 실패는 보고할 곳이 없다 — sink 는 [EntrySink.begin]
                         // 이 스트림을 준 엔트리만 [EntrySink.finish] 로 받는다는 계약이다.
+                        budget.addSkipped(SolidSkip.remainderAfter(t, entry.declaredSize, drained))
                     }
                     consumedBefore += spentNow()
                     sink.consumed(consumedBefore)
                     continue
                 }
 
+                val guarded = budget.guard(SevenZEntryStream(file, owned = false)) { spentNow() }
                 var written = 0L
                 var failure: Throwable? = null
                 try {
@@ -347,7 +364,10 @@ class SevenZArchiveReader(
                     if (t is ParseLimitExceededException && t.isFatalForArchive()) throw t
                     failure = t
                 }
+                // 고른 항목이 도중에 끝났으면(항목 상한·깨짐) 남은 것을 라이브러리가 다음 항목의 첫 `read` 에서 흘려보낸다 —
+                // 건너뛰는 항목과 같은 셈이다. 끝난 뒤에 더한다 — 넘으면 아카이브를 끝내되 이 항목의 실패는 먼저 알린다.
                 sink.finish(entry, written, failure)
+                if (failure != null) budget.addSkipped(SolidSkip.remainderAfter(failure, entry.declaredSize, written))
                 consumedBefore += spentNow()
                 sink.consumed(consumedBefore)
             }

@@ -88,10 +88,10 @@ object OutputNames {
         return trimBase(n)
     }
 
-    /** 마지막 조각만, 받지 않는 글자를 뺀다. 글의 방향을 바꾸는 글자는 `_` 로 — 파일 쪽(`EditorSlots.cleanName`)과 같은 자리·같은 모양이다. */
+    /** 마지막 조각만, 받지 않는 글자를 뺀다. 글의 방향을 바꾸는 글자와 보이지 않는 글자(`PathNames.isHiddenAt`)는 `_` 로 — 파일 쪽(`EditorSlots.cleanName`)과 같은 자리·같은 모양이다. */
     private fun clean(name: String?): String? {
         if (name == null) return null
-        val leaf = name.substringAfterLast('/').substringAfterLast('\\').map { if (PathNames.isBidiControl(it)) '_' else it }.joinToString("")
+        val leaf = PathNames.replaceHidden(name.substringAfterLast('/').substringAfterLast('\\'), '_')
         val n = BAD.replace(leaf, "").trim()
         return n.ifEmpty { null }
     }

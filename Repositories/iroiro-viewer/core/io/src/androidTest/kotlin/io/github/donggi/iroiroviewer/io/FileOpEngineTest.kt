@@ -837,4 +837,51 @@ class FileOpEngineTest {
         }
         Unit
     }
+
+    // ---- 같은 작업 안의 대소문자 겹침 · 볼륨을 넘는 이동 ---------------------
+
+    /**
+     * 앱 내부(`filesDir` — ext4, 대소문자를 가린다)의 `a/IMG_1.JPG`·`b/img_1.jpg` 를 공유 저장소의 앱 폴더로 **덮어쓰기** 이동하면 둘 다
+     * 남아야 한다 — 대상이 대소문자를 가리지 않으면 둘째는 `(2)` 로, 가리면 제 이름으로. 볼륨이 달라(EXDEV) 복사 + 원본 견줌 + 지우기 길을 탄다.
+     */
+    @Test
+    fun 대소문자만_다른_두_파일을_덮어쓰기로_옮겨도_둘_다_남는다() = runBlocking {
+        val inside = File(context.filesDir, "casemove-${System.nanoTime()}")
+        try {
+            val first = File(inside, "a/IMG_1.JPG").apply { parentFile?.mkdirs(); writeText("first") }
+            val second = File(inside, "b/img_1.jpg").apply { parentFile?.mkdirs(); writeText("second") }
+            val dest = File(work, "dest").apply { mkdirs() }
+            val outcome = engine.move(listOf(first.absolutePath, second.absolutePath), dest.absolutePath, FileOpEngine.Conflict.OVERWRITE) { }
+
+            assertTrue("이동이 끝나야 한다: $outcome", outcome is FileOpEngine.Outcome.Done)
+            assertEquals(0, (outcome as FileOpEngine.Outcome.Done).failed)
+            assertFalse("원본이 지워져야 한다(이동)", first.exists() || second.exists())
+            val landed = dest.listFiles().orEmpty().map { it.readText() }.sorted()
+            assertEquals("둘 다 남는다: ${dest.list()?.toList()}", listOf("first", "second"), landed)
+        } finally {
+            inside.deleteRecursively()
+        }
+        Unit
+    }
+
+    /** '둘 다 보관' 이 지은 `A (2).txt` 를 같은 작업의 `a (2).txt` 가 덮지 않는다 — 셋 다 남는다(대상이 대소문자를 가리든 아니든). */
+    @Test
+    fun 둘_다_보관이_지은_이름을_같은_작업이_덮지_않는다() = runBlocking {
+        val inside = File(context.filesDir, "casemove3-${System.nanoTime()}")
+        try {
+            val srcs = listOf("x/a.txt" to "x", "y/A.txt" to "y", "z/a (2).txt" to "z").map { (path, text) ->
+                File(inside, path).apply { parentFile?.mkdirs(); writeText(text) }
+            }
+            val dest = File(work, "dest3").apply { mkdirs() }
+            val outcome = engine.move(srcs.map { it.absolutePath }, dest.absolutePath, FileOpEngine.Conflict.OVERWRITE) { }
+
+            assertTrue("이동이 끝나야 한다: $outcome", outcome is FileOpEngine.Outcome.Done)
+            assertEquals(0, (outcome as FileOpEngine.Outcome.Done).failed)
+            val landed = dest.listFiles().orEmpty().map { it.readText() }.sorted()
+            assertEquals("셋 다 남는다: ${dest.list()?.toList()}", listOf("x", "y", "z"), landed)
+        } finally {
+            inside.deleteRecursively()
+        }
+        Unit
+    }
 }

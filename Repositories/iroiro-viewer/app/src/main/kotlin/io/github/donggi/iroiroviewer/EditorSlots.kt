@@ -357,8 +357,8 @@ internal object EditorSlots {
         val room = PathRules.MAX_NAME_BYTES - ".$ext".toByteArray(Charsets.UTF_8).size
         fun tidy(s: String) = s.trim { it.isWhitespace() || it == '.' }
         fun base(n: String): String {
-            // 글의 방향을 바꾸는 글자는 `_` 로 — `PathRules.sanitize` 와 같고, 편집기 쪽 `OutputNames` 도 같은 자리에서 같게 한다.
-            val leaf = n.substringAfterLast('/').substringAfterLast('\\').map { if (PathNames.isBidiControl(it)) '_' else it }.joinToString("")
+            // 글의 방향을 바꾸는 글자와 보이지 않는 글자([PathNames.isHiddenAt])는 `_` 로 — `PathRules.sanitize` 와 같고, 편집기 쪽 `OutputNames` 도 같은 자리에서 같게 한다.
+            val leaf = PathNames.replaceHidden(n.substringAfterLast('/').substringAfterLast('\\'), '_')
             var b = BAD.replace(leaf, "").trim()
             // 확장자를 먼저 뗀다 — 점·빈칸을 걷은 뒤에 보면 `.hwp` 가 `hwp` 라는 이름이 된다. 점 둘레의 빈칸(`보고서. hwp`)도 확장자로 본다.
             val dot = b.lastIndexOf('.')

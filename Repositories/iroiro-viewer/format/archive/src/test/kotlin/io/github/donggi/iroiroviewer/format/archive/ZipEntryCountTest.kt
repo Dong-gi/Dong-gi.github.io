@@ -147,4 +147,97 @@ class ZipEntryCountTest {
             assertNull(ZipEntryCount.read(FileDocumentSource(f)), "$n 바이트")
         }
     }
+
+    // ---- 적힌 수만 속인 ZIP — 라이브러리는 서명이 이어지는 동안 읽는다 --------------------------------
+
+    /** 레코드 [n] 개짜리 ZIP 을 쓰고, 적힌 개수 칸을 모두 [declared] 로 고친다(ZIP64 면 그 레코드의 칸까지). */
+    private fun lyingZip(name: String, n: Int, declared: Int, zip64: Boolean = false, prefix: Int = 0, suffix: Int = 0): File {
+        val plain = File(dir, "$name.src")
+        ZipArchiveOutputStream(plain).use { out ->
+            if (zip64) out.setUseZip64(org.apache.commons.compress.archivers.zip.Zip64Mode.Always)
+            repeat(n) { i ->
+                out.putArchiveEntry(ZipArchiveEntry("e$i.txt"))
+                out.write(byteArrayOf(i.toByte()))
+                out.closeArchiveEntry()
+            }
+        }
+        val b = plain.readBytes()
+        val eocd = b.size - 22
+        check(b[eocd] == 0x50.toByte() && b[eocd + 3] == 0x06.toByte()) { "주석 없는 EOCD 여야 한다" }
+        fun put16(at: Int, v: Int) { b[at] = v.toByte(); b[at + 1] = (v shr 8).toByte() }
+        fun put64(at: Int, v: Long) { for (i in 0 until 8) b[at + i] = (v shr (8 * i)).toByte() }
+        fun u16(at: Int) = (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8)
+        if (u16(eocd + 8) != 0xFFFF) put16(eocd + 8, declared)
+        if (u16(eocd + 10) != 0xFFFF) put16(eocd + 10, declared)
+        if (zip64) {
+            val locator = eocd - 20
+            check(b[locator + 2] == 0x06.toByte() && b[locator + 3] == 0x07.toByte()) { "ZIP64 로케이터가 없다" }
+            var z = 0L
+            for (i in 7 downTo 0) z = (z shl 8) or (b[locator + 8 + i].toLong() and 0xFF)
+            put64(z.toInt() + 24, declared.toLong())
+            put64(z.toInt() + 32, declared.toLong())
+        }
+        val f = File(dir, name)
+        f.writeBytes(ByteArray(prefix) { 0x20 } + b + ByteArray(suffix) { 0x20 })
+        return f
+    }
+
+    private val twenty = ParseLimits.DEFAULT.copy(maxEntries = 20)
+
+    /**
+     * 우리 검사(`checkDeclaredEntryCount`)가 **라이브러리가 목록을 만들기 전에** 막는다. 예외만 보면 약하다 — 검사가 없어도
+     * 라이브러리가 레코드를 다 만든 뒤 엔트리마다 세는 `beginEntry` 가 같은 `maxEntries` 로 막는다. 그 길이면 센 수가 21 이다.
+     */
+    private fun assertRejectedBeforeLibrary(f: File) {
+        val budget = EntryBudget(twenty)
+        val e = assertFailsWith<ParseLimitExceededException> { ZipArchiveReader(FileDocumentSource(f), budget) }
+        assertEquals("maxEntries", e.limitName)
+        assertEquals(0, budget.entryCount, "라이브러리가 목록을 만든 뒤에야 막혔다")
+    }
+
+    @Test
+    fun `적힌 수만 줄인 ZIP 은 실제 레코드로 센다`() {
+        val f = lyingZip("lying.zip", n = 50, declared = 3)
+        // 적힌 수(3)만 보던 판은 3 을 답해 라이브러리가 50개를 모두 객체로 만든 뒤에야 막혔다.
+        assertEquals(21L, ZipEntryCount.read(FileDocumentSource(f), 20), "상한 + 1 에서 멈춘다")
+        assertEquals(50L, ZipEntryCount.read(FileDocumentSource(f)))
+        assertRejectedBeforeLibrary(f)
+    }
+
+    @Test
+    fun `ZIP64 의 적힌 수만 줄여도 센다`() {
+        val f = lyingZip("lying64.zip", n = 50, declared = 3, zip64 = true)
+        assertEquals(21L, ZipEntryCount.read(FileDocumentSource(f), 20))
+        assertRejectedBeforeLibrary(f)
+    }
+
+    @Test
+    fun `앞에 다른 것이 붙은 ZIP 도 라이브러리가 읽는 자리부터 센다`() {
+        // 자기 풀림 실행 파일처럼 앞에 바이트가 붙으면 라이브러리는 중앙 목록 위치에 그 길이를 더해 읽는다.
+        val f = lyingZip("prefixed.zip", n = 50, declared = 3, prefix = 1_000)
+        assertEquals(21L, ZipEntryCount.read(FileDocumentSource(f), 20))
+        assertRejectedBeforeLibrary(f)
+    }
+
+    @Test
+    fun `끝에 바이트가 붙어 주석 길이가 어긋난 ZIP 도 센다`() {
+        // 주석 길이가 맞는 EOCD 는 없지만 라이브러리는 끝에서 가장 가까운 서명을 EOCD 로 쓰고 레코드를 전부 만든다.
+        // null(검사하지 않음)을 답하던 판은 적힌 수도 센 수도 보지 않았다.
+        val f = lyingZip("tail.zip", n = 50, declared = 3, suffix = 1)
+        assertEquals(21L, ZipEntryCount.read(FileDocumentSource(f), 20), "적힌 수는 0 으로 치고 센 레코드로")
+        assertRejectedBeforeLibrary(f)
+        val honest = lyingZip("tail-honest.zip", n = 20, declared = 20, suffix = 1)
+        assertEquals(20L, ZipEntryCount.read(FileDocumentSource(honest), 20))
+        open(honest, twenty).use { assertEquals(20, it.entries.size) }
+    }
+
+    @Test
+    fun `정직한 ZIP 은 상한 안이면 열린다`() {
+        val f = lyingZip("honest.zip", n = 20, declared = 20)
+        assertEquals(20L, ZipEntryCount.read(FileDocumentSource(f), 20))
+        open(f, twenty).use { assertEquals(20, it.entries.size) }
+        val f64 = lyingZip("honest64.zip", n = 20, declared = 20, zip64 = true)
+        assertEquals(20L, ZipEntryCount.read(FileDocumentSource(f64), 20))
+        open(f64, twenty).use { assertEquals(20, it.entries.size) }
+    }
 }

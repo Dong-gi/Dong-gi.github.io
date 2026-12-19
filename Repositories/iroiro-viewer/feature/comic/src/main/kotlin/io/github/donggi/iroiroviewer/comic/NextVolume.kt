@@ -68,7 +68,7 @@ object NextVolume {
         // 지금 책보다 **뒤에** 오는 것만. 같은 키(대소문자만 다른 이름)는 이름 글자로 가른다 — 목록의 안정 정렬과 같다.
         val after = siblings.asSequence()
             .filter { it.name != current.name || it.isDirectory != current.isDirectory }
-            .filter { it.name != TrashStore.DIR_NAME }
+            .filter { !it.name.equals(TrashStore.DIR_NAME, ignoreCase = true) }
             .filter { showHidden || !it.name.startsWith('.') }
             .map { it to NameSortKey.of(it.name, collator) }
             .filter { (c, key) ->

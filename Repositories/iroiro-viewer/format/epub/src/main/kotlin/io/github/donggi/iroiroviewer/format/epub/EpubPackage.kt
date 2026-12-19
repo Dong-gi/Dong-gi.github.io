@@ -1,5 +1,6 @@
 package io.github.donggi.iroiroviewer.format.epub
 
+import io.github.donggi.iroiroviewer.safety.ParseLimitExceededException
 import io.github.donggi.iroiroviewer.safety.ParseLimits
 import io.github.donggi.iroiroviewer.safety.SafeXml
 import org.xmlpull.v1.XmlPullParser
@@ -138,6 +139,7 @@ internal object EpubPackage {
                         if (!id.isNullOrBlank() && !href.isNullOrBlank()) {
                             val path = EpubHref.resolve(base, href)
                             if (path != null) {
+                                checkCount("item", items.size, limits)
                                 items.add(
                                     Item(
                                         id = id,
@@ -164,6 +166,7 @@ internal object EpubPackage {
                         // 사용자가 읽는 순서가 책이 말한 순서와 달라진다.
                         val linear = parser.getAttributeValue(null, "linear")
                         if (!idref.isNullOrBlank() && !linear.equals("no", ignoreCase = true)) {
+                            checkCount("itemref", spine.size, limits)
                             spine.add(idref)
                             spineProps.add(parser.getAttributeValue(null, "properties").orEmpty().take(MAX_PROPERTIES))
                         }
@@ -227,6 +230,17 @@ internal object EpubPackage {
             spineProperties = spineProps,
             pageProgressionRtl = rtl,
         )
+    }
+
+    /**
+     * 매니페스트 항목·차례 항목이 하나 더 들어가도 되는가. **책의 ZIP 이 담을 수 있는 항목 수(`maxEntries`)를 넘는 목록은
+     * 정상 책에 없다** — 항목마다 파일 하나가 있어야 장·자원이 된다. 상한이 없으면 32 MiB OPF 하나가 짧은 `<itemref>`
+     * 수백만 개로 목록 둘(그리고 `EpubBook` 이 그것으로 짓는 표)을 수백 MB 로 키운다. 넘으면 책을 '너무 크다' 로 끝낸다.
+     */
+    private fun checkCount(what: String, size: Int, limits: ParseLimits) {
+        if (size >= limits.maxEntries) {
+            throw ParseLimitExceededException("maxEntries", "OPF 의 $what ${size + 1}개 (상한 ${limits.maxEntries})")
+        }
     }
 
     /** 식별자를 이만큼만 모은다. 수만 개를 적은 악성 OPF 가 메모리를 채우지 못하게. */

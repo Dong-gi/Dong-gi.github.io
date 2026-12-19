@@ -57,22 +57,25 @@ object PathRules {
     }
 
     /**
-     * 우리가 만들어 내는 이름(아카이브 해제·복원·다른 앱에서 받은 사본)을 쓸 수 있게 다듬는다.
+     * 우리가 만들어 내는 이름(아카이브 해제·복원·다른 앱에서 받은 사본)과 **복사·이동이 대상에 쓰는 이름**(`FileOpEngine.transfer` — 원본 이름도
+     * 이것을 지난다)을 쓸 수 있게 다듬는다.
      *
-     * **글의 방향을 바꾸는 글자([PathNames.isBidiControl])도 `_` 로 바꾼다** — 압축 안의 이름이나 보낸 쪽이 적은
-     * 이름에 U+202E 가 끼면 `.apk` 가 화면에서 `.pdf` 처럼 보인다. 사용자가 직접 적는 이름([validate])은 고쳐 주지 않는다 — 이미 있는
-     * 이름과 함께 화면에서만 드러낸다([PathNames.forDisplay]).
+     * **글의 방향을 바꾸는 글자와 보이지 않는 글자([PathNames.isHiddenAt] — 제어·서식 문자, 줄·문단 나눔, 한글 채움 글자, 아무것도 잇지
+     * 않는 ZWJ·ZWNJ, 깃발 밖의 태그 글자)도 `_` 로 바꾼다** — 압축 안의 이름이나 보낸 쪽이 적은 이름에 U+202E 가 끼면 `.apk` 가 화면에서
+     * `.pdf` 처럼 보이고, 폭 없는 글자가 끼면 이미 있는 이름과 똑같아 보이는 다른 이름이 생긴다. 사용자가 직접 적는 이름([validate])은
+     * 고쳐 주지 않는다 — 이미 있는 이름과 함께 화면에서만 드러낸다([PathNames.forDisplay]).
      *
      * 자를 때 **확장자를 살린다.** 앞에서부터 255바이트를 자르면 `.jpg` 가 날아가
      * 무슨 파일인지 알 수 없게 된다.
      */
     fun sanitize(name: String): String {
         var s = name.trim().ifEmpty { "이름없음" }
+        // 보이지 않는 글자는 자리(앞뒤 글자)를 보고 가르므로 글자별 map 보다 먼저 통째로 본다.
+        s = PathNames.replaceHidden(s, '_')
         s = s.map { c ->
             when {
                 c.code < 0x20 || c.code == 0x7F -> '_'
                 c in FORBIDDEN -> '_'
-                PathNames.isBidiControl(c) -> '_'
                 else -> c
             }
         }.joinToString("")

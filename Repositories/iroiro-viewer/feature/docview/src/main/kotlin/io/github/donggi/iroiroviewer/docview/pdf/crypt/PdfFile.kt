@@ -13,7 +13,8 @@ package io.github.donggi.iroiroviewer.docview.pdf.crypt
  * ## 막는 것
  *
  * `/Prev` 가 자기 자신을 가리키는 파일(무한 루프), xref 구역이 수만 개인 파일, `/Size` 가
- * 수십억인 파일. 각각 방문 집합·구역 상한·객체 수 상한으로 끊는다.
+ * 수십억인 파일. 각각 방문 집합·구역 상한·객체 수 상한으로 끊는다. 그리고 **번호표의 항목 수를 파일
+ * 크기로** 묶는다([XrefBudget]) — 몇 KB 로 압축한 xref 스트림이 항목 수백만 개를 적어 표 하나가 수백 MB 가 되는 파일.
  */
 internal class PdfFile private constructor(
     private val src: PdfSource,
@@ -227,6 +228,66 @@ internal class PdfFile private constructor(
         /** 객체 번호 상한(명세의 구현 한계, 부록 C). */
         const val MAX_OBJECTS = 8_388_607
 
+        /** 표(`xref`) 항목 하나의 길이 — 명세 7.5.4 가 정확히 20 바이트로 정한다. */
+        const val TABLE_ENTRY_BYTES = 20
+
+        /**
+         * xref 스트림 항목 하나에 셈하는 파일 바이트. 말뭉치 PDF 25건에서 가장 빽빽한 것이 항목 하나에 109 바이트였다(xref
+         * 스트림, 2026-12 — 적힌 항목 수 / 파일 크기). 객체 스트림에 몰린 작은 사전(양식의 칸 등)이 압축되면 그보다 훨씬
+         * 빽빽할 수 있어 넉넉히 잡았다 — 근거는 재 본 값이지 명세가 아니다.
+         */
+        const val STREAM_ENTRY_BYTES = 8
+
+        /** 고전 표에서 읽을 수 있는 항목 수(모든 표 구역의 합) — [TABLE_ENTRY_BYTES] 와 [MAX_OBJECTS]. */
+        internal fun tableCap(fileSize: Long): Long = minOf(maxOf(fileSize, 0L) / TABLE_ENTRY_BYTES, MAX_OBJECTS.toLong() + 1)
+
+        /** 번호표가 가질 수 있는 **서로 다른 번호**의 수(xref 스트림이 더할 때) — [STREAM_ENTRY_BYTES] 와 [MAX_OBJECTS]. */
+        internal fun streamCap(fileSize: Long): Long = minOf(maxOf(fileSize, 0L) / STREAM_ENTRY_BYTES, MAX_OBJECTS.toLong() + 1)
+
+        /** xref 스트림에서 읽는 레코드의 총수(모든 스트림, 같은 번호를 다시 적은 것까지) — 일의 양. 파일 바이트 하나에 하나. */
+        internal fun streamWorkCap(fileSize: Long): Long = maxOf(fileSize, 0L)
+
+        /**
+         * xref 로 읽는 번호표가 가질 수 있는 항목 수. 객체 번호 상한([MAX_OBJECTS])만으로는 메모리를 막지 못한다 — xref
+         * 스트림의 `/W` 가 `[1 0 0]` 이면 항목 하나가 풀린 바이트 하나이고 그 바이트들은 거의 다 같아 몇 KB 로 압축된다.
+         * `/Index` 가 800만 개를 적으면 `HashMap` 항목이 800만 개(수백 MB)다. 그래서 둘로 나눠 센다.
+         *
+         * - **고전 표** — 레코드가 파일 안의 바이트 그 자체다. 표 구역들의 길이 합은 파일 크기를 넘지 못하므로 명세대로 쓴
+         *   파일은 [tableCap] 을 넘을 수 없다. 넘는 것은 레코드를 20 바이트보다 짧게 쓴 파일이다.
+         * - **xref 스트림** — 한 스트림의 레코드 수는 **풀린 길이 / 레코드 폭**(`/W` 의 합)을 넘지 못한다(그 너머는 읽지
+         *   않는다 — 정확한 상한). 폭의 합이 0 이면 레코드가 바이트를 차지하지 않아 상한이 없으므로 그 스트림은 깨진 것으로
+         *   친다. 풀린 길이는 압축으로 얼마든 늘어나므로 파일 전체를 한 번 더 묶는다 — 메모리를 정하는 **서로 다른 번호의 수**
+         *   (`entries.size`)는 [streamCap] 으로, 같은 번호를 다시 적은 것까지 센 **레코드 총수**(일의 양)는 [streamWorkCap] 으로.
+         *   둘을 가르는 까닭 — 고칠 때마다 표 전체(`/Index [0 Size]`)를 다시 적는 도구가 있다. 압축된 레코드는 1~3 바이트라
+         *   레코드 총수를 [streamCap] 에 견주면 그런 파일이 몇 번의 고침 만에 다시 세우기로 갔다(다시 세우기의 한계가 아래다).
+         *
+         * 넘으면 [PdfSyntaxException] 으로 **다시 세우기**에 넘긴다(거절이 아니다). 그러니 상한에 닿은 정상 파일이 잃는 것은
+         * 다시 세우기의 한계다 — 다시 세우기는 `N G obj` 를 실제로 찾은 것만 적으므로 **객체 스트림 안의 객체를 표에 갖지
+         * 못하고**(글 꺼내기는 객체 스트림을 훑어 나중에 찾고, 복호기는 쓰면서 알아 간다), 제자리 다시 쓰기(PDF 잠그기·풀기)는
+         * 다시 세운 파일을 '상했다' 로 거절한다. 렌더(pdfium)는 이 표를 쓰지 않는다.
+         */
+        internal class XrefBudget(fileSize: Long) {
+            private val tableMax = tableCap(fileSize)
+            private val streamMax = streamCap(fileSize)
+            private val streamWorkMax = streamWorkCap(fileSize)
+            private var table = 0L
+            private var streamRecords = 0L
+
+            fun tableRecord() {
+                if (++table > tableMax) throw PdfSyntaxException("xref 표 항목이 파일 크기에 비해 많다")
+            }
+
+            /** xref 스트림의 레코드 하나를 읽기 전에. */
+            fun streamRecord() {
+                if (++streamRecords > streamWorkMax) throw PdfSyntaxException("xref 스트림 레코드가 파일 크기에 비해 많다")
+            }
+
+            /** xref 스트림의 레코드를 번호표에 넣은 뒤에 — [distinct] 는 번호표의 크기. */
+            fun streamNumbers(distinct: Int) {
+                if (distinct > streamMax) throw PdfSyntaxException("xref 스트림의 번호가 파일 크기에 비해 많다")
+            }
+        }
+
         /**
          * @param checkCancelled xref 구역마다, 다시 세울 때는 1 MiB 마다 부른다. 취소면 여기서 던져라.
          *   다시 세우기는 파일 전체를 훑으므로(수백 MB 일 수 있다) 이것이 없으면 여는 시간 상한도
@@ -248,6 +309,7 @@ internal class PdfFile private constructor(
         private fun readXref(src: PdfSource, checkCancelled: () -> Unit): PdfFile? {
             val start = findStartXref(src) ?: return null
             val entries = HashMap<Int, Entry>()
+            val budget = XrefBudget(src.size)
             val trailer = LinkedHashMap<String, PdfObj>()
             val visited = HashSet<Long>()
             var offset: Long? = start
@@ -257,14 +319,14 @@ internal class PdfFile private constructor(
                 checkCancelled()
                 if (!visited.add(offset)) break // /Prev 가 되돌아왔다
                 if (++sections > MAX_SECTIONS) throw PdfSyntaxException("xref 구역이 너무 많다")
-                val section = readSection(src, probe, offset, entries) ?: return null
+                val section = readSection(src, probe, offset, entries, budget) ?: return null
                 for ((k, v) in section.map) {
                     if (k !in XREF_ONLY_KEYS) trailer.putIfAbsent(k, v)
                 }
                 // 혼합형(hybrid) 파일: 표 구역의 트레일러가 xref 스트림을 따로 가리킨다.
                 val xrefStm = (section["XRefStm"] as? PdfNum)?.long
                 if (xrefStm != null && visited.add(xrefStm)) {
-                    readSection(src, probe, xrefStm, entries)
+                    readSection(src, probe, xrefStm, entries, budget)
                 }
                 offset = (section["Prev"] as? PdfNum)?.long
             }
@@ -300,6 +362,7 @@ internal class PdfFile private constructor(
             file: PdfFile,
             offset: Long,
             entries: MutableMap<Int, Entry>,
+            budget: XrefBudget,
         ): PdfDict? {
             val c = PdfCursor(src, offset)
             val p = PdfParser(c)
@@ -307,17 +370,17 @@ internal class PdfFile private constructor(
             val save = c.pos
             val first = p.parseObject()
             if (first is PdfParser.Keyword && first.text == "xref") {
-                return readTable(p, c, entries)
+                return readTable(p, entries, budget)
             }
             c.seek(save)
             val obj = file.readAt(offset) ?: return null
             val dict = obj.dict ?: return null
             if (dict.name("Type") != "XRef" || !obj.isStream) return null
-            readXrefStream(file, obj, entries)
+            readXrefStream(file, obj, entries, budget)
             return dict
         }
 
-        private fun readTable(p: PdfParser, c: PdfCursor, entries: MutableMap<Int, Entry>): PdfDict? {
+        private fun readTable(p: PdfParser, entries: MutableMap<Int, Entry>, budget: XrefBudget): PdfDict? {
             while (true) {
                 val a = p.parseObject() ?: return null
                 if (a is PdfParser.Keyword) {
@@ -330,6 +393,7 @@ internal class PdfFile private constructor(
                     throw PdfSyntaxException("xref 소구역이 범위를 넘는다")
                 }
                 for (i in 0 until count) {
+                    budget.tableRecord()
                     val off = (p.parseObject() as? PdfNum)?.long ?: return null
                     val gen = (p.parseObject() as? PdfNum)?.int ?: return null
                     val kind = (p.parseObject() as? PdfParser.Keyword)?.text ?: return null
@@ -344,7 +408,7 @@ internal class PdfFile private constructor(
             }
         }
 
-        private fun readXrefStream(file: PdfFile, obj: Indirect, entries: MutableMap<Int, Entry>) {
+        private fun readXrefStream(file: PdfFile, obj: Indirect, entries: MutableMap<Int, Entry>, budget: XrefBudget) {
             val dict = obj.dict ?: return
             val w = (dict["W"] as? PdfArray)?.items?.map { (it as? PdfNum)?.int ?: 0 }
                 ?: throw PdfSyntaxException("xref 스트림에 W 가 없다")
@@ -355,9 +419,10 @@ internal class PdfFile private constructor(
             // xref 스트림은 암호화되지 않는다(명세 7.6.1) — 그대로 푼다.
             val len = file.streamLength(obj) { it }
             if (len > PdfFilters.MAX_DECODED) throw PdfSyntaxException("xref 스트림이 너무 크다")
-            val data = PdfFilters.decode(dict, file.readBytes(obj.dataStart, len.toInt()))
             val rec = w[0] + w[1] + w[2]
-            if (rec == 0) return
+            // 폭이 0 이면 레코드가 바이트를 차지하지 않는다 — '풀린 길이 / 폭' 이라는 상한이 없다([XrefBudget]).
+            if (rec == 0) throw PdfSyntaxException("xref 스트림의 W 가 모두 0 이다")
+            val data = PdfFilters.decode(dict, file.readBytes(obj.dataStart, len.toInt()))
             var p = 0
             var i = 0
             while (i + 1 < index.size) {
@@ -367,7 +432,8 @@ internal class PdfFile private constructor(
                     throw PdfSyntaxException("xref 스트림 색인이 범위를 넘는다")
                 }
                 for (k in 0 until count) {
-                    if (p + rec > data.size) return
+                    if (p + rec > data.size) return // 풀린 길이 / 폭 — 그 너머의 레코드는 없다
+                    budget.streamRecord()
                     val type = if (w[0] == 0) 1L else field(data, p, w[0])
                     val f2 = field(data, p + w[0], w[1])
                     val f3 = field(data, p + w[0] + w[1], w[2])
@@ -379,6 +445,7 @@ internal class PdfFile private constructor(
                         2L -> entries.putIfAbsent(num, InStream(f2.toInt(), f3.toInt()))
                         else -> Unit // 모르는 종류는 명세가 '무시하라' 고 한다
                     }
+                    budget.streamNumbers(entries.size)
                 }
                 i += 2
             }

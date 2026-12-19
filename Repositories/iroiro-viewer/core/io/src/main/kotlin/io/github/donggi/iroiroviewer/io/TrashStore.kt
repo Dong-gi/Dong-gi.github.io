@@ -636,9 +636,14 @@ class TrashStore(
          */
         fun storedFileOf(volumeRoot: String, uuid: String): File = File(File(volumeRoot, DIR_NAME), uuid)
 
-        /** 이 경로가 휴지통 폴더(또는 그 안)인가. 목록에서 감추는 데 쓴다. */
-        fun isTrashPath(path: String): Boolean =
-            path.endsWith("/$DIR_NAME") || path.contains("/$DIR_NAME/")
+        /**
+         * 이 경로가 휴지통 폴더(또는 그 안)인가. 목록에서 감추고 썸네일을 디스크에 남기지 않는 데 쓴다. **대소문자를 가리지 않는다** — 공유
+         * 저장소(FUSE)와 SD 카드는 `.IROIRO-TRASH` 도 같은 폴더로 열므로, 글자 그대로 견주면 그 이름으로 휴지통 안이 목록·썸네일에 드러난다.
+         */
+        fun isTrashPath(path: String): Boolean {
+            val p = path.lowercase(java.util.Locale.ROOT)
+            return p.endsWith("/$DIR_NAME") || p.contains("/$DIR_NAME/")
+        }
 
         /**
          * 되돌릴 때 쓸 이름. **원래 이름을 먼저 그대로 시도한다** — `sanitize` 를 무조건 걸면 `...` 이나

@@ -8,6 +8,7 @@ import io.github.donggi.iroiroviewer.format.archive.ArchiveEntry
 import io.github.donggi.iroiroviewer.format.archive.ArchiveReader
 import io.github.donggi.iroiroviewer.format.html.HtmlSanitizer
 import io.github.donggi.iroiroviewer.format.html.HtmlShell
+import io.github.donggi.iroiroviewer.safety.LimitedInputStream
 import io.github.donggi.iroiroviewer.safety.ParseLimits
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -320,7 +321,10 @@ class EpubBook internal constructor(
 
     private fun readText(path: String): String? {
         val stream = openResource(path) ?: return null
-        val bytes = stream.use { it.readBytes() }
+        // **읽는 도중에 끊는다.** 위생기도 길이를 보지만 그것은 다 읽어 힙에 올린 뒤다 — 항목별 상한(256 MiB)까지
+        // 바이트로, 다시 UTF-16 글자로 두 벌을 쥔 뒤에야 거절한다. 여기서는 `maxXmlBytes` 를 **바이트**로 센다(위생기는 같은
+        // 값을 글자 수로 센다) — 한국어 장(UTF-8 로 글자당 3 바이트)은 1,100만 자 남짓에서 끊긴다.
+        val bytes = LimitedInputStream(stream, limits.maxXmlBytes, "maxXmlBytes").use { it.readBytes() }
         // **XHTML 의 인코딩은 UTF-8 이 명세의 기본값이다.** BOM 이 있으면 떼고,
         // 아니면 UTF-8 로 읽는다 — 다른 인코딩을 쓴 EPUB 은 명세 위반이고, 그때는
         // 대체 문자가 뜨더라도 그 사실이 보이는 편이 낫다.

@@ -50,7 +50,11 @@ class EpubOpener(
         var reader: ArchiveReader? = null
         var book: EpubBook? = null
         try {
-            reader = ZipArchiveReader(source, EntryBudget(limits), FormatId.EPUB)
+            // **총량 상한은 책 하나에 걸지 않는다.** 예산 하나를 책이 사는 동안 쓰는데 EPUB 쪽에는 `resetOutput`
+            // 을 부를 '한 번의 작업' 의 경계가 없다 — 장·그림·글꼴 요청이 쌓여 총량(1 GiB)에 닿으면 그 뒤의 장과 그림이
+            // 빈 쪽이 된다(악의 없이도 큰 그림책을 오래 읽으면 닿는다). 한 번에 힙에 올리는 양은 요청 하나가 정하고,
+            // 그것은 항목별 상한(`maxSingleOutput`)과 압축비 상한이 그대로 막는다.
+            reader = ZipArchiveReader(source, bookBudget(limits), FormatId.EPUB)
             val entries = reader.entries
             // **ZIP 암호는 '암호로는 열 수 없는 방식' 이 아니다.** 공개된 암호 방식인데 EPUB 에서
             // 아직 암호를 받지 않을 뿐이다. `Encrypted`('암호로는 열 수 없다')로 말하면 사용자가
@@ -176,6 +180,12 @@ class EpubOpener(
     }
 
     companion object {
+        /**
+         * 책 하나가 사는 동안 쓰는 예산. 엔트리 수·항목별 상한·압축비는 [limits] 그대로이고 **총량만 없다**(부르는 자리의 주석).
+         */
+        internal fun bookBudget(limits: ParseLimits): EntryBudget =
+            EntryBudget(limits.copy(maxTotalOutput = Long.MAX_VALUE))
+
         const val WARN_MIMETYPE = "mimetype"
         const val WARN_DUPLICATE = "duplicate"
         /** 풀 수 없는 방식으로 걸린 글꼴이 있다. 그 글꼴은 기본 글꼴로 대신 보인다. */

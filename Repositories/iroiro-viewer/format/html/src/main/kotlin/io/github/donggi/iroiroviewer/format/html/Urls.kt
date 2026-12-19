@@ -22,10 +22,35 @@ import io.github.donggi.iroiroviewer.format.UnsupportedFeatures
  * | `http:` · `file:` · `content:` · `data:text/html` | 버린다 |
  * | `javascript:` · `vbscript:` | 버린다. **스크립트로 센다** |
  * | 그 밖(상대경로) | 리졸버에게 묻는다 |
+ *
+ * ## HTML 속성의 값은 문자 참조를 먼저 푼다([rewriteAttribute])
+ *
+ * 브라우저는 속성 값의 참조를 **푼 뒤에** 주소로 읽는다 — `href="javascript&colon;…"` 은 `javascript:` 이고
+ * `src="data&colon;text/html,…"` 는 `data:text/html` 이다. 원문을 그대로 견주면 `:` 가 보이지 않아 스킴이 없는 상대경로로 보이고,
+ * 리졸버가 내줄 수 없다고 답하면 다행이지만 그 판단이 리졸버마다 달라진다. 그래서 푼 값을 판정하고, 남길 때는 **푼 값을 다시
+ * 이스케이프해** 적는다(`HtmlSanitizer` 의 `Kept.plain`) — 우리가 판정한 글과 브라우저가 읽을 글이 같아야 한다. 우리 표에 없는 이름
+ * 참조가 남으면 무엇으로 풀릴지 모르므로 주소째 버리고 '알아보지 못한 문자 참조' 로 센다(바깥 주소라는 뜻이 아니다). CSS 안의 주소([Css])는 HTML 참조를 풀지 않는다 — CSS 의 문법이 아니다.
  */
 internal object Urls {
 
     private const val DATA_IMAGE = "data:image/"
+
+    /**
+     * HTML 속성의 주소. 문자 참조를 풀고([CharRefs.decode]) [rewrite] 한다. 돌려준 값은 **푼 글**이다 — 적을 때 `&` 까지 다시
+     * 이스케이프해야 한다. 표에 없는 이름 참조가 남으면 null.
+     */
+    fun rewriteAttribute(
+        raw: String,
+        resolve: HtmlSanitizer.Resolver,
+        dropped: UnsupportedFeatures,
+    ): String? {
+        val decoded = CharRefs.decode(raw)
+        if (decoded.unknown) {
+            dropped.record(UnsupportedFeatures.UNKNOWN_CHAR_REFERENCE)
+            return null
+        }
+        return rewrite(decoded.text, resolve, dropped)
+    }
 
     fun rewrite(
         raw: String,

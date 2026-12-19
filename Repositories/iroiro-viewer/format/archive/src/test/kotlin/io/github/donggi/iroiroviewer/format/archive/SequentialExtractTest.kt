@@ -174,7 +174,8 @@ class SequentialExtractTest {
      *
      * solid 아카이브에서 건너뛰는 것은 '안 푸는 것' 이 아니라 '풀어서 버리는 것' 이다.
      * 그 바이트를 세지 않으면 압축폭탄이 계측 바깥으로 샌다 — 아무것도 고르지 않고
-     * 아카이브를 지나가는 것만으로 상한을 넘길 수 있어야 한다.
+     * 아카이브를 지나가는 것만으로 상한을 넘길 수 있어야 한다. 세는 곳은 총량이 아니라
+     * 건너뛰기 합이다(`EntryBudget.addSkipped` — 풀기의 총량은 디스크의 빈 자리다).
      */
     @Test
     fun `7z 에서 아무것도 고르지 않아도 푼 양이 예산에 잡힌다`() {
@@ -183,7 +184,8 @@ class SequentialExtractTest {
         Archives.open(FileDocumentSource(f), ParseLimits.DEFAULT, budget).use { r ->
             r.extractSequentially(Collector { false })
         }
-        assertEquals(8L * 64 * 1024, budget.totalOutput, "건너뛴 바이트가 세어지지 않았다")
+        assertEquals(8L * 64 * 1024, budget.skippedOutput, "건너뛴 바이트가 세어지지 않았다")
+        assertEquals(0L, budget.totalOutput, "낸 것이 없다")
     }
 
     /** 상한을 넘기면 순차 추출도 끊긴다. 화면은 이것을 '너무 큽니다' 로 옮긴다. */

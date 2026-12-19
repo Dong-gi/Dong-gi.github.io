@@ -2,7 +2,6 @@ package io.github.donggi.iroiroviewer.editor
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.graphics.pdf.PdfRenderer
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
@@ -29,7 +28,8 @@ import java.io.IOException
  * 권한이 필요 없다(PDF 는 인쇄 창이 사용자가 고른 곳에 쓴다).
  *
  * 문서는 둘 가운데 하나다 — 파일 이름의 확장자로 가린다:
- * - **PDF**(ONLYOFFICE — x2t 가 지은 것): 그 바이트를 그대로 인쇄 창에 준다([PdfAdapter]). 쪽 수와 첫 쪽의 크기는 `PdfRenderer` 로 읽는다.
+ * - **PDF**(ONLYOFFICE — x2t 가 지은 것): 그 바이트를 그대로 인쇄 창에 준다([PdfAdapter]). 쪽 수는 '모른다'(`PAGE_COUNT_UNKNOWN`)로 넘긴다 —
+ *   인쇄 창(스풀러)이 받은 PDF 를 스스로 세어 미리 보기를 그린다. 이 프로세스에서 `PdfRenderer`(pdfium)로 미리 열지 않는다(아래 [startPdf]).
  * - **HTML**(rhwp — 쪽마다 SVG, 쪽 크기는 `@page`): **화면에 붙이지 않은 WebView** 에 싣고 그 WebView 의 인쇄 어댑터를 쓴다(아래).
  *
  * 문서는 편집기와 같은 가짜 출처에서 연다(`/__io/page/<표>` — 엔진의 CSP, 글꼴은 편집기와 같은 자리에서). 자바스크립트를 켜지만 문서는
@@ -137,28 +137,15 @@ class PrintJob(
         show(Adapter(v.createPrintDocumentAdapter(title)), paper)
     }
 
-    /** PDF — 쪽 수와 첫 쪽의 크기를 읽은 뒤(작업 스레드) 인쇄 창을 띄운다. 읽지 못하면 깨진 PDF 다 — 띄우지 않는다. */
+    /**
+     * PDF — 곧바로 인쇄 창을 띄운다. **이 프로세스에서 PDF 를 미리 풀지 않는다** — 예전에는 쪽 수와 첫 쪽의 크기를 `PdfRenderer` 로 읽었는데,
+     * 그 PDF 는 엔진(x2t)이 문서에서 지은 것이라 문서를 지은 사람이 그 바이트를 고를 수 있다. pdfium 의 결함이 편집기 프로세스(문서·엔진의
+     * 저장소를 든다) 안에서 터지지 않게, 푸는 일은 인쇄 스풀러(따로 된 시스템 프로세스)에 맡긴다. 그래서 잃는 것 — 용지를 모를 때 첫 쪽의 크기로
+     * 고르던 기본 용지(이제 인쇄 창의 기본값 — 엔진이 알려 준 용지 [paper] 는 그대로 쓴다), 그리고 읽을 수 없는 PDF 를 인쇄 창 전에 '인쇄하지
+     * 못했다' 로 끝내던 것(이제 인쇄 창이 뜬 뒤 스풀러가 실패를 보인다).
+     */
     private fun startPdf() {
-        Thread({
-            val (pages, first) = try {
-                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-                    PdfRenderer(fd).use { r ->
-                        val size = if (r.pageCount > 0) r.openPage(0).use { p -> PaperSizes.of(p.width * MM_PER_POINT, p.height * MM_PER_POINT) } else null
-                        r.pageCount to size
-                    }
-                }
-            } catch (e: IOException) {
-                if (BuildConfig.DEBUG) Log.w(TAG, "pdf unreadable", e)
-                main.post { end(failed = true) }
-                return@Thread
-            } catch (e: SecurityException) { // 암호가 걸린 PDF — 엔진이 짓지 않는다
-                if (BuildConfig.DEBUG) Log.w(TAG, "pdf unreadable", e)
-                main.post { end(failed = true) }
-                return@Thread
-            }
-            if (BuildConfig.DEBUG) Log.i(TAG, "print pdf pages=$pages first=$first")
-            main.post { if (!done) show(PdfAdapter(pages), paper ?: first) }
-        }, "editor-print").start()
+        show(PdfAdapter(), paper)
     }
 
     private fun show(adapter: PrintDocumentAdapter, paper: PaperSizes.Match?) {
@@ -212,7 +199,7 @@ class PrintJob(
      * 지은 PDF 를 그대로 내준다 — 쪽의 배치는 이미 정해졌다(용지를 바꿔도 다시 짓지 않는다 — 인쇄 창이 맞춰 줄인다). 쪽 고르기는 인쇄 창이
      * 한다(다 썼다고 답하면 고른 쪽만 찍는다). 치운 뒤의 부름은 '취소' 로 답한다.
      */
-    private inner class PdfAdapter(private val pages: Int) : PrintDocumentAdapter() {
+    private inner class PdfAdapter : PrintDocumentAdapter() {
         override fun onLayout(
             oldAttributes: PrintAttributes?,
             newAttributes: PrintAttributes,
@@ -226,7 +213,7 @@ class PrintJob(
             }
             val info = PrintDocumentInfo.Builder("$title.pdf")
                 .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
-                .setPageCount(if (pages > 0) pages else PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
                 .build()
             callback.onLayoutFinished(info, oldAttributes == null)
         }
@@ -302,9 +289,6 @@ class PrintJob(
         const val POLL_MS = 100L
         const val MIN_POLLS = 2
         const val MAX_POLLS = 150
-
-        /** PDF 의 쪽 크기(포인트, 1/72 인치) → mm. */
-        const val MM_PER_POINT = 25.4 / 72.0
 
         /** 배치를 한 번 일으켜(그려야 할 글꼴을 청하게) 글꼴 묶음의 상태를 돌려준다. */
         const val FONTS_STATUS =

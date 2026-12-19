@@ -407,21 +407,24 @@ object HtmlSanitizer {
                     // **문자 참조를 먼저 푼다.** 브라우저는 푼 글을 CSS 로 읽는다 — `url&lpar;…&rpar;` 도 주소다. 우리 표에 없는
                     // 이름 참조가 남으면 그 글을 믿지 않는다(브라우저가 무엇으로 풀지 모른다) — 속성째 버린다.
                     val decoded = CharRefs.decode(value)
-                    if (!decoded.unknown) {
+                    if (decoded.unknown) {
+                        dropped.record(UnsupportedFeatures.UNKNOWN_CHAR_REFERENCE)
+                    } else {
                         val css = Css.sanitizeDeclarations(decoded.text, resolve, dropped, out.room, checkpoint)
                         if (css.isNotBlank()) kept.add(Kept(name, css, plain = true))
                     }
                 }
+                // 문자 참조를 푼 값을 판정하고 푼 값을 다시 이스케이프해 적는다([Urls.rewriteAttribute]).
                 name in URL_ATTRS -> {
-                    val url = Urls.rewrite(value, resolve, dropped)
-                    if (url != null) kept.add(Kept(name, url))
+                    val url = Urls.rewriteAttribute(value, resolve, dropped)
+                    if (url != null) kept.add(Kept(name, url, plain = true))
                 }
                 // 표현 속성의 값은 CSS 다([CSS_URL_ATTRS]). 참조가 없으면(`fill="red"` — 거의 전부) 원문 그대로, 있으면 문자 참조를 푼
                 // 글을 `style=""` 과 같은 위생기에 넣는다. 우리 표에 없는 이름 참조가 남으면 속성째 버린다(`style` 과 같은 판단).
                 name in CSS_URL_ATTRS -> {
                     val decoded = CharRefs.decode(value)
                     when {
-                        decoded.unknown -> Unit
+                        decoded.unknown -> dropped.record(UnsupportedFeatures.UNKNOWN_CHAR_REFERENCE)
                         !CssRefs.hasRefs(decoded.text) -> kept.add(Kept(name, value))
                         else -> {
                             val css = Css.sanitizeDeclarations(decoded.text, resolve, dropped, out.room, checkpoint)

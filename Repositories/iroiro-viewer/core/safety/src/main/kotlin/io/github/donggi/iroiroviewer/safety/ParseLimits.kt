@@ -41,6 +41,15 @@ data class ParseLimits(
     val maxTotalOutput: Long = 1L * 1024 * 1024 * 1024,
 
     /**
+     * solid 아카이브(7z 의 solid 폴더·solid RAR)에서 고른 항목에 닿으려고 **풀어서 버리는** 총 바이트 — 작업량의 상한.
+     *
+     * 버린 바이트는 디스크에도 힙에도 남지 않으므로 [maxTotalOutput] 과 따로 센다(풀기의 총량은 대상 볼륨의 여유 공간이다 —
+     * 건너뛴 양을 거기 세면 20 GB solid RAR 의 마지막 파일 하나를 10 GB 남은 기기에 풀 수 없다). 이 양의 일부는 라이브러리가
+     * 우리 계측 밖에서 푼다 — RAR 은 전부이고 취소도 닿지 않는다 — 그래서 선언 크기로 미리 센다.
+     */
+    val maxSkippedOutput: Long = 1L * 1024 * 1024 * 1024,
+
+    /**
      * 압축비 상한. 이것만으로 막으면 정상 파일을 거부한다 — 0 으로 채운 로그 파일은
      * 1000:1 을 쉽게 넘는다. 그래서 [ratioFloorBytes] 를 넘긴 뒤에만 본다.
      */
@@ -82,6 +91,7 @@ data class ParseLimits(
             maxEntries = 1_000,
             maxSingleOutput = 1L * 1024 * 1024,
             maxTotalOutput = 4L * 1024 * 1024,
+            maxSkippedOutput = 4L * 1024 * 1024,
             openTimeoutMs = 5_000,
         )
 
@@ -97,6 +107,9 @@ data class ParseLimits(
          * 넘으면 어차피 `ENOSPC` 로 멈춘다. 대신 **엔트리별 방어는 그대로 둔다**:
          * 단일 엔트리 크기와 압축비는 폭탄을 막는 값이라 푼다고 풀릴 이유가 없다.
          *
+         * solid 에서 건너뛰는 양([maxSkippedOutput])은 여유 공간과 상관이 없다. 엔트리 하나의 상한과 같은 값으로 둔다 — 그만큼
+         * 풀리는 항목 하나를 지나야 뒤 항목에 닿는 정상 아카이브가 있다.
+         *
          * @param freeBytes 대상 볼륨의 남은 바이트. 모르면 0 을 주고, 그러면 [DEFAULT]
          *   의 총량을 그대로 쓴다 — **모를 때 무제한으로 여는 쪽으로 기울지 않는다.**
          */
@@ -106,6 +119,7 @@ data class ParseLimits(
                 maxTotalOutput = maxOf(total, DEFAULT.maxTotalOutput),
                 // 엔트리 하나가 4 GiB 를 넘는 정상 아카이브가 있다(디스크 이미지·영상).
                 maxSingleOutput = 64L * 1024 * 1024 * 1024,
+                maxSkippedOutput = 64L * 1024 * 1024 * 1024,
             )
         }
 

@@ -2,6 +2,7 @@ package io.github.donggi.iroiroviewer.format.archive
 
 import io.github.donggi.iroiroviewer.format.DocumentSource
 import io.github.donggi.iroiroviewer.format.FormatId
+import io.github.donggi.iroiroviewer.model.PathNames
 import io.github.donggi.iroiroviewer.safety.ArchivePath
 import io.github.donggi.iroiroviewer.safety.EntryBudget
 import io.github.donggi.iroiroviewer.safety.ParseLimitExceededException
@@ -238,12 +239,12 @@ internal object StreamNames {
 
     /**
      * 풀기가 이 이름으로 **실제로 만들 파일 이름**(위 5). 풀기는 이름 조각마다 `PathRules.sanitize`(core:io — 이 모듈은 거기
-     * 닿지 않는다)를 지나므로 그 글자 규칙을 여기 옮겼다: 앞뒤 공백을 떼고, 제어 문자와 FAT 금지문자를 `_` 로 바꾸고, 끝의 점·공백을
-     * 뗀다. **255바이트 자르기는 옮기지 않았다** — 4,096바이트까지 받는 FNAME 이 잘려서 압축 파일 이름과 같아지는 자리는 풀기의
+     * 닿지 않는다)를 지나므로 그 글자 규칙을 여기 옮겼다: 앞뒤 공백을 떼고, 보이지 않는 글자(`PathNames.replaceHidden` — 같은 판정이다)와
+     * 제어 문자와 FAT 금지문자를 `_` 로 바꾸고, 끝의 점·공백을 뗀다(차례도 `sanitize` 와 같다). **255바이트 자르기는 옮기지 않았다** — 4,096바이트까지 받는 FNAME 이 잘려서 압축 파일 이름과 같아지는 자리는 풀기의
      * 마지막 관문(`SelfOverwriteGuard` — 파일의 정체로 견준다)이 막는다. 두 규칙을 한 벌로 묶지 못한 대가로, `PathRules` 의 글자
      * 규칙이 바뀌면 여기도 바꿔야 한다.
      */
-    private fun asWritten(name: String): String = name.trim()
+    private fun asWritten(name: String): String = PathNames.replaceHidden(name.trim(), '_')
         .map { c -> if (c.code < 0x20 || c.code == 0x7F || c in FAT_FORBIDDEN) '_' else c }
         .joinToString("")
         .trimEnd('.', ' ')
